@@ -1,56 +1,51 @@
-# 听记 Tingji
+<h1 align="center">Tingji · 听记</h1>
 
-开源、本地优先、轻量的会议录音与转写工具。录音 / 导入音视频 → 转写 → AI 总结，数据只留在本机。
+<p align="center">Record meetings, transcribe audio locally, and turn conversations into notes on macOS.</p>
 
-## 特点
+<p align="center">
+  <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a> · <a href="https://github.com/245678000000/tingji/releases/tag/v0.1.0">Download for macOS</a>
+</p>
 
-- **双模式转写**：本地 Whisper 模型（App 内一键下载，Metal 加速，完全离线），或任意 OpenAI 兼容的云端转写 API（OpenAI、Groq、硅基流动等）。
-- **双模式总结**：本机 Ollama / LM Studio，或任意 OpenAI 兼容大模型（DeepSeek、通义、OpenAI…），也支持 Anthropic Claude。
-- **轻量**：Tauri 2 + Rust，安装包约十几 MB；模型按需下载。
-- **隐私**：录音、转录、设置都在本机数据目录；API Key 存在系统钥匙串。
-- **录线上会议**：同时录麦克风和系统声音（macOS 14.6+ Core Audio Process Tap，不进机器人、不需要屏幕录制权限），两路按时间对齐混音，并分轨保存。
-- 支持 MP3 / WAV / M4A / FLAC / OGG / MP4 / MOV / MKV 等；导出 Markdown / SRT / VTT / TXT。
-- 国内网络可切换 hf-mirror 镜像下载模型。
+## Highlights
 
-## 开发
+- **Record a meeting or import a file.** Capture microphone and system audio together, or import an existing audio or video file.
+- **Transcribe without uploading audio.** Download a Whisper model in the app and transcribe offline, or configure a cloud transcription API instead.
+- **See who said what.** When recording both audio sources, Tingji separates microphone audio from system audio. An optional speaker model can distinguish speakers in imported files and single-source recordings.
+- **Turn transcripts into meeting notes.** Generate an optional AI summary with a local or cloud service. Export to Markdown, plain text, SRT, or VTT.
 
-需要 Rust、Node.js、CMake（编译 whisper.cpp）。录系统声音需要 macOS 14.6+。
+![Tingji showing an AI-generated summary for a sample meeting](./docs/screenshots/summary.png)
 
-```bash
-npm install
-npm run tauri dev      # 开发
-npm run tauri build    # 打包
+## How it works
+
+```text
+┌──────────────────┐     ┌────────────────┐     ┌────────────┐
+│ Record or import │────▶│ Transcription  │────▶│ Transcript │
+└──────────────────┘     │ Local or cloud │     └─┬───────┬──┘
+                         └────────────────┘       │       │
+                                                  │       ▼
+                                                  │   ┌────────────┐
+                                                  │   │ AI summary │
+                                                  │   │ Optional   │
+                                                  │   └────────────┘
+                                                  ▼
+                                             ┌────────┐
+                                             │ Export │
+                                             └────────┘
 ```
 
-本地转写测试：
+Markdown export includes the summary when one is available. With local transcription, audio stays on your Mac during transcription. If you choose cloud transcription or summarization, the app sends audio or transcript text, respectively, to the service you configure.
 
-```bash
-cd src-tauri
-TINGJI_TEST_MODEL=/path/ggml-base.bin TINGJI_TEST_AUDIO=/path/a.m4a cargo test --lib -- --ignored --nocapture
-```
+## Quick Install
 
-## 结构
+1. Download `Tingji_0.1.0_aarch64.dmg` from the [v0.1.0 preview release](https://github.com/245678000000/tingji/releases/tag/v0.1.0).
+2. Open the DMG and drag **听记** into **Applications**.
 
-```
-src-tauri/src/
-  audio.rs       解码任意音视频 → 16kHz 单声道
-  recorder.rs    麦克风 + 系统声音录音（cpal / Process Tap），时钟对齐
-  models.rs      模型目录、下载（进度/取消/镜像）
-  transcribe.rs  本地 whisper.cpp / 云端 API（长音频自动切片）
-  llm.rs         总结（OpenAI 兼容 / Anthropic）
-  store.rs       转录记录（JSON 文件）
-  settings.rs / secrets.rs
-src/             React + Tailwind 界面
-```
+The preview requires an Apple silicon Mac running macOS 14.6 or later. The installer has not been notarized by Apple, so macOS may block the first launch.
 
-## 路线图
+## Quick Start
 
-- [x] 系统声音采集（Core Audio Process Tap）
-- [ ] 说话人区分：先用分轨区分「我 / 对方」，再做多人（sherpa-onnx diarization）
-- [ ] SenseVoice 等中文更强的本地模型
-- [ ] 实时字幕、对整个资料库问答、MCP
-- [ ] 长转录稿分段总结
+1. Open **模型** (Models) and download a Whisper transcription model. Wait for the download to finish.
+2. Open **录音与导入** (Record & Import) and drop in a short audio or video file. To record instead, click the record button, then **结束并转写** (Stop & Transcribe).
+3. Open the finished transcript. Use **导出** (Export) to save it in your preferred format.
 
-## License
-
-待定（建议 MIT）
+To generate meeting notes, configure an AI service under **设置 → AI 总结** (Settings → AI Summary), then click **生成总结** (Generate Summary) from the transcript's summary tab.
