@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api, AUDIO_EXTENSIONS, Settings, Transcript } from "./lib/api";
 import Sidebar from "./components/Sidebar";
-import NewView from "./components/NewView";
+import NewView, { useRecorder } from "./components/NewView";
 import TranscriptView from "./components/TranscriptView";
 import ModelsView from "./components/ModelsView";
 import SettingsView from "./components/SettingsView";
@@ -17,6 +17,7 @@ export type View =
 
 export default function App() {
   const [view, setView] = useState<View>({ kind: "new" });
+  const recorder = useRecorder(setView);
   const [transcripts, setTranscripts] = useState<Transcript[]>([]);
   const [progress, setProgress] = useState<Record<string, number>>({});
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -27,6 +28,8 @@ export default function App() {
   useEffect(() => {
     refresh();
     api.getSettings().then(setSettings);
+    const onFocus = () => refresh();
+    window.addEventListener("focus", onFocus);
     const unsubs = [
       listen<Transcript>("transcript-updated", ({ payload }) => {
         setTranscripts((list) => {
@@ -55,7 +58,10 @@ export default function App() {
         }
       }),
     ];
-    return () => unsubs.forEach((p) => p.then((f) => f()));
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      unsubs.forEach((p) => p.then((f) => f()));
+    };
   }, [refresh]);
 
   const updateSettings = useCallback((patch: Partial<Settings>) => {
@@ -80,11 +86,18 @@ export default function App() {
 
   return (
     <div className="flex h-full">
-      <Sidebar view={view} setView={setView} transcripts={transcripts} progress={progress} />
+      <Sidebar
+        view={view}
+        setView={setView}
+        transcripts={transcripts}
+        progress={progress}
+        recState={recorder.rec}
+        recSeconds={recorder.seconds}
+      />
       <main className="relative flex min-w-0 flex-1 flex-col bg-bg">
         <div data-tauri-drag-region className="absolute inset-x-0 top-0 z-10 h-10" />
         {settings && view.kind === "new" && (
-          <NewView settings={settings} setView={setView} />
+          <NewView settings={settings} setView={setView} recorder={recorder} />
         )}
         {view.kind === "transcript" && current && (
           <TranscriptView

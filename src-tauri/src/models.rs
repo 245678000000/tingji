@@ -49,11 +49,36 @@ macro_rules! whisper {
     };
 }
 
+pub const SENSE_VOICE_ID: &str = "sense-voice-small";
+pub const SENSE_VOICE_MODEL: &str = "sense-voice/model.int8.onnx";
+pub const SENSE_VOICE_TOKENS: &str = "sense-voice/tokens.txt";
+
 pub const DIARIZE_ID: &str = "diarize-3dspeaker";
 pub const DIARIZE_SEGMENTATION: &str = "diarize/segmentation.onnx";
 pub const DIARIZE_EMBEDDING: &str = "diarize/embedding.onnx";
 
 pub const CATALOG: &[ModelInfo] = &[
+    ModelInfo {
+        id: SENSE_VOICE_ID,
+        kind: "asr",
+        name: "SenseVoice Small（中文增强）",
+        description: "中文首选：针对普通话、中英混杂与远场轻声优化，速度极快且无静音幻觉（支持中/英/粤/日/韩）",
+        size_mb: 240,
+        ram_gb: 1,
+        recommended: true,
+        files: &[
+            ModelFile {
+                repo_path: "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx",
+                dest: SENSE_VOICE_MODEL,
+                bytes: 239_233_841,
+            },
+            ModelFile {
+                repo_path: "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/tokens.txt",
+                dest: SENSE_VOICE_TOKENS,
+                bytes: 315_894,
+            },
+        ],
+    },
     whisper!("base", "Whisper Base", "最小最快，适合试用或配置较低的电脑，中文准确率一般", 148, 1, false),
     whisper!("small", "Whisper Small", "速度和质量较均衡", 488, 2, false),
     whisper!(

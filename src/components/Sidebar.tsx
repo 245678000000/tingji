@@ -1,20 +1,30 @@
 import { useMemo, useState } from "react";
-import { AudioLines, Boxes, FileAudio, Mic, Plus, Search, Settings2 } from "lucide-react";
+import { AudioLines, Boxes, FileAudio, Loader2, Mic, Pencil, Plus, Search, Settings2, Sparkles } from "lucide-react";
 import type { View } from "../App";
-import { fmtDate, fmtDuration, isBusy, STATUS_LABEL, Transcript } from "../lib/api";
+import type { RecState } from "./NewView";
+import { api, fmtClock, fmtDate, fmtDuration, isBusy, STATUS_LABEL, Transcript } from "../lib/api";
+import { toast } from "./Toast";
 
 export default function Sidebar({
   view,
   setView,
   transcripts,
   progress,
+  recState,
+  recSeconds,
 }: {
   view: View;
   setView: (v: View) => void;
   transcripts: Transcript[];
   progress: Record<string, number>;
+  recState: RecState;
+  recSeconds: number;
 }) {
   const [q, setQ] = useState("");
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [aiNamingId, setAiNamingId] = useState<string | null>(null);
+
   const filtered = useMemo(() => {
     const k = q.trim().toLowerCase();
     if (!k) return transcripts;
@@ -25,6 +35,38 @@ export default function Sidebar({
         t.segments.some((s) => s.text.toLowerCase().includes(k)),
     );
   }, [q, transcripts]);
+
+  const startRename = (t: Transcript, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    setRenamingId(t.id);
+    setRenameDraft(t.title);
+  };
+
+  const commitRename = async (t: Transcript) => {
+    const next = renameDraft.trim();
+    setRenamingId(null);
+    if (next && next !== t.title) {
+      try {
+        await api.renameTranscript(t.id, next);
+      } catch (e) {
+        toast(String(e), "error");
+      }
+    }
+  };
+
+  const triggerAiRename = async (t: Transcript, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (aiNamingId) return;
+    setAiNamingId(t.id);
+    try {
+      const next = await api.aiRenameTranscript(t.id);
+      toast(`已命名为「${next}」`);
+    } catch (err) {
+      toast(String(err), "error");
+    } finally {
+      setAiNamingId(null);
+    }
+  };
 
   const navBtn = (active: boolean) =>
     `flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] transition-colors ${
@@ -52,7 +94,24 @@ export default function Sidebar({
 
       <div className="px-3 pb-2">
         <button onClick={() => setView({ kind: "new" })} className={navBtn(view.kind === "new")}>
-          <Mic size={15} /> 录音与导入
+          <Mic size={15} className={recState === "recording" ? "text-red-500" : ""} />
+          <span>录音与导入</span>
+          {recState !== "idle" && (
+            <span
+              className={`ml-auto flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-[11px] tabular-nums ${
+                recState === "recording"
+                  ? "bg-red-500/12 text-red-600"
+                  : "bg-amber-500/15 text-amber-700"
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  recState === "recording" ? "animate-pulse bg-red-500" : "bg-amber-500"
+                }`}
+              />
+              {recState === "paused" ? `暂停 ${fmtClock(recSeconds)}` : fmtClock(recSeconds)}
+            </span>
+          )}
         </button>
       </div>
 
@@ -77,11 +136,13 @@ export default function Sidebar({
         {filtered.map((t) => {
           const active = view.kind === "transcript" && view.id === t.id;
           const busy = isBusy(t.status);
+          const isRenaming = renamingId === t.id;
           return (
-            <button
+            <div
               key={t.id}
-              onClick={() => setView({ kind: "transcript", id: t.id })}
-              className={`mb-0.5 w-full rounded-lg px-2.5 py-2 text-left transition-colors ${
+              onClick={() => !isRenaming && setView({ kind: "transcript", id: t.id })}
+              onDoubleClick={(e) => startRename(t, e)}
+              className={`group mb-0.5 w-full cursor-pointer rounded-lg px-2.5 py-2 text-left transition-colors ${
                 active ? "bg-hover" : "hover:bg-hover/60"
               }`}
             >
@@ -91,7 +152,54 @@ export default function Sidebar({
                 ) : (
                   <FileAudio size={12} className="shrink-0 text-faint" />
                 )}
-                <span className="truncate text-[13px] font-medium">{t.title}</span>
+                {isRenaming ? (
+                  <input
+                    value={renameDraft}
+                    autoFocus
+                    onFocus={(e) => e.currentTarget.select()}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onBlur={() => commitRename(t)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        commitRename(t);
+                      } else if (e.key === "Escape") {
+                        setRenamingId(null);
+                      }
+                    }}
+                    className="min-w-0 flex-1 rounded border border-accent bg-panel px-1.5 py-0.5 text-[13px] font-medium outline-none"
+                  />
+                ) : (
+                  <>
+                    <span className="min-w-0 flex-1 truncate text-[13px] font-medium" title="双击可手动重命名">
+                      {t.title}
+                    </span>
+                    {t.segments.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={(e) => triggerAiRename(t, e)}
+                        disabled={aiNamingId === t.id}
+                        title="用 AI 自动生成标题"
+                        aria-label="用 AI 自动生成标题"
+                        className={`shrink-0 rounded p-0.5 text-faint transition-opacity hover:bg-panel hover:text-accent ${
+                          aiNamingId === t.id ? "opacity-100 text-accent" : "opacity-0 group-hover:opacity-100"
+                        }`}
+                      >
+                        {aiNamingId === t.id ? <Loader2 size={11.5} className="animate-spin" /> : <Sparkles size={11.5} />}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={(e) => startRename(t, e)}
+                      title="手动重命名"
+                      aria-label="手动重命名"
+                      className="shrink-0 rounded p-0.5 text-faint opacity-0 transition-opacity hover:bg-panel hover:text-text group-hover:opacity-100"
+                    >
+                      <Pencil size={11.5} />
+                    </button>
+                  </>
+                )}
               </div>
               <div className="mt-0.5 flex items-center gap-1.5 pl-[18px] text-[11.5px] text-faint">
                 <span>{fmtDate(t.created_at)}</span>
@@ -104,7 +212,7 @@ export default function Sidebar({
                 )}
                 {t.status === "error" && <span className="ml-auto text-danger">出错</span>}
               </div>
-            </button>
+            </div>
           );
         })}
       </div>

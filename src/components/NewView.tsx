@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { AlertTriangle, Mic, MonitorSpeaker, Pause, Play, Square, Trash2, Upload } from "lucide-react";
@@ -7,7 +7,7 @@ import { api, AUDIO_EXTENSIONS, fmtClock, ModelStatus, RecordSource, Settings } 
 import { Segmented } from "./ModelsView";
 import { toast } from "./Toast";
 
-type RecState = "idle" | "recording" | "paused" | "stopping";
+export type RecState = "idle" | "recording" | "paused" | "stopping";
 type Level = { mic: number | null; system: number | null; seconds: number };
 
 const BARS = 48;
@@ -27,31 +27,147 @@ const SOURCE_HINT: Record<RecordSource, string> = {
   system: "只录电脑播放的声音，适合旁听网课、直播和视频",
 };
 
-export default function NewView({ settings, setView }: { settings: Settings; setView: (v: View) => void }) {
+/// 全局录音控制器（挂载在 App 顶层，保证切换页面或重载窗口时绝不丢失正在进行的录音控制状态）。
+export function useRecorder(setView: (v: View) => void) {
   const [rec, setRec] = useState<RecState>("idle");
   const [seconds, setSeconds] = useState(0);
   const [micLv, setMicLv] = useState<number[]>(silent);
   const [sysLv, setSysLv] = useState<number[]>(silent);
   const [source, setSource] = useState<RecordSource>(loadSource);
-  const [devices, setDevices] = useState<string[]>([]);
   const [device, setDevice] = useState<string>("");
-  const [models, setModels] = useState<ModelStatus[]>([]);
+  const [customTitle, setCustomTitle] = useState<string>("");
   const recRef = useRef(rec);
   recRef.current = rec;
+  const titleRef = useRef(customTitle);
+  titleRef.current = customTitle;
+
+  const syncBackend = useCallback(async () => {
+    try {
+      const st = await api.recordingStatus();
+      if (st) {
+        setSource(st.source);
+        setDevice(st.device ?? "");
+        setSeconds(st.seconds);
+        setRec((cur) => (cur === "stopping" ? cur : st.paused ? "paused" : "recording"));
+      } else {
+        setRec((cur) => (cur === "stopping" ? cur : "idle"));
+      }
+    } catch {}
+  }, []);
 
   useEffect(() => {
-    api.listInputDevices().then(setDevices);
-    api.listModels().then(setModels);
+    syncBackend();
     const un = listen<Level>("record-level", ({ payload }) => {
       setSeconds(payload.seconds);
+      // 若前端状态意外处于 idle 但收到了后端实时录音电平，自动恢复为 recording 状态
+      if (recRef.current === "idle") {
+        syncBackend();
+      }
       const shape = (x: number | null) =>
-        x == null || recRef.current === "paused" ? 0 : Math.min(1, Math.sqrt(x) * 1.4);
+        x == null || recRef.current === "paused" ? 0 : Math.min(1, Math.pow(x, 0.42) * 1.6);
       setMicLv((l) => [...l.slice(1), shape(payload.mic)]);
       setSysLv((l) => [...l.slice(1), shape(payload.system)]);
     });
     return () => {
       un.then((f) => f());
     };
+  }, [syncBackend]);
+
+  const pickSource = useCallback((v: string) => {
+    setSource(v as RecordSource);
+    try {
+      localStorage.setItem("record-source", v);
+    } catch {}
+  }, []);
+
+  const start = useCallback(async () => {
+    try {
+      await api.startRecording(source, device || null);
+      setSeconds(0);
+      setMicLv(silent());
+      setSysLv(silent());
+      setRec("recording");
+    } catch (e) {
+      // 如果后端已经在录音，立即同步真实状态以展示停止/暂停按钮
+      await syncBackend();
+      toast(String(e), "error");
+    }
+  }, [source, device, syncBackend]);
+
+  const stop = useCallback(
+    async (discard: boolean) => {
+      setRec("stopping");
+      try {
+        const t = await api.stopRecording(discard, titleRef.current.trim() || undefined);
+        setRec("idle");
+        setSeconds(0);
+        setMicLv(silent());
+        setSysLv(silent());
+        setCustomTitle("");
+        if (t) setView({ kind: "transcript", id: t.id });
+      } catch (e) {
+        await syncBackend();
+        toast(String(e), "error");
+      }
+    },
+    [setView, syncBackend],
+  );
+
+  const togglePause = useCallback(async () => {
+    const next = recRef.current === "recording";
+    await api.pauseRecording(next);
+    setRec(next ? "paused" : "recording");
+  }, []);
+
+  return {
+    rec,
+    seconds,
+    micLv,
+    sysLv,
+    source,
+    device,
+    setDevice,
+    customTitle,
+    setCustomTitle,
+    pickSource,
+    start,
+    stop,
+    togglePause,
+  };
+}
+
+export type RecorderController = ReturnType<typeof useRecorder>;
+
+export default function NewView({
+  settings,
+  setView,
+  recorder,
+}: {
+  settings: Settings;
+  setView: (v: View) => void;
+  recorder: RecorderController;
+}) {
+  const {
+    rec,
+    seconds,
+    micLv,
+    sysLv,
+    source,
+    device,
+    setDevice,
+    customTitle,
+    setCustomTitle,
+    pickSource,
+    start,
+    stop,
+    togglePause,
+  } = recorder;
+  const [devices, setDevices] = useState<string[]>([]);
+  const [models, setModels] = useState<ModelStatus[]>([]);
+
+  useEffect(() => {
+    api.listInputDevices().then(setDevices);
+    api.listModels().then(setModels);
   }, []);
 
   const localModel = models.find((m) => m.id === settings.local_model);
@@ -60,36 +176,6 @@ export default function NewView({ settings, setView }: { settings: Settings; set
     settings.asr_engine === "api"
       ? `云端 API · ${settings.asr_api_model}`
       : `本地 · ${localModel?.name ?? settings.local_model}`;
-
-  const start = async () => {
-    try {
-      await api.startRecording(source, device || null);
-      setSeconds(0);
-      setMicLv(silent());
-      setSysLv(silent());
-      setRec("recording");
-    } catch (e) {
-      toast(String(e), "error");
-    }
-  };
-
-  const stop = async (discard: boolean) => {
-    setRec("stopping");
-    try {
-      const t = await api.stopRecording(discard);
-      setRec("idle");
-      if (t) setView({ kind: "transcript", id: t.id });
-    } catch (e) {
-      setRec("idle");
-      toast(String(e), "error");
-    }
-  };
-
-  const togglePause = async () => {
-    const next = rec === "recording";
-    await api.pauseRecording(next);
-    setRec(next ? "paused" : "recording");
-  };
 
   const pick = async () => {
     const sel = await open({ multiple: true, filters: [{ name: "音频 / 视频", extensions: AUDIO_EXTENSIONS }] });
@@ -101,14 +187,10 @@ export default function NewView({ settings, setView }: { settings: Settings; set
   };
 
   const active = rec !== "idle";
-  const pickSource = (v: string) => {
-    setSource(v as RecordSource);
-    try {
-      localStorage.setItem("record-source", v);
-    } catch {}
-  };
   const showMic = source !== "system";
   const showSys = source !== "mic";
+  const recentMicPeak = Math.max(...micLv.slice(-30));
+  const lowMicWarning = rec === "recording" && showMic && seconds >= 4 && recentMicPeak < 0.28;
 
   return (
     <div className="flex flex-1 flex-col items-center overflow-y-auto px-8 pb-10 pt-16">
@@ -149,6 +231,13 @@ export default function NewView({ settings, setView }: { settings: Settings; set
           </div>
           <p className="mt-2 text-[12px] text-faint">{SOURCE_HINT[source]}</p>
 
+          <input
+            value={customTitle}
+            onChange={(e) => setCustomTitle(e.target.value)}
+            placeholder="输入本次录音标题（可选，不填默认按时间命名，录完也可随时改名）"
+            className="mt-3.5 w-full rounded-lg border border-line bg-bg/60 px-3 py-1.5 text-[13px] outline-none transition-colors placeholder:text-faint focus:border-accent"
+          />
+
           <div className="relative my-6 flex h-20 flex-col justify-center">
             {showMic && (
               <Wave values={micLv} active={active} up={showSys} color="bg-accent" />
@@ -188,6 +277,12 @@ export default function NewView({ settings, setView }: { settings: Settings; set
           <div className="text-center font-mono text-[34px] font-light tabular-nums tracking-wider">
             {fmtClock(seconds)}
           </div>
+
+          {lowMicWarning && (
+            <p className="mt-2 text-center text-[11.5px] text-amber-600">
+              麦克风声音较轻（转写时会自动增强，也可检查麦克风设备或调高系统输入音量）
+            </p>
+          )}
 
           <div className="mt-6 flex items-center justify-center gap-4">
             {!active ? (

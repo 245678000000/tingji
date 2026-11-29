@@ -32,6 +32,13 @@ export interface Transcript {
 
 export type RecordSource = "both" | "mic" | "system";
 
+export interface RecordingStatus {
+  paused: boolean;
+  source: RecordSource;
+  device: string | null;
+  seconds: number;
+}
+
 export interface Settings {
   asr_engine: "local" | "api";
   local_model: string;
@@ -43,10 +50,12 @@ export interface Settings {
   llm_api_base: string;
   llm_model: string;
   auto_summary: boolean;
+  auto_title: boolean;
   summary_prompt: string;
   download_mirror: "huggingface" | "hf-mirror";
   diarize: boolean;
   num_speakers: number;
+  export_dir: string;
 }
 
 export interface ModelStatus {
@@ -82,17 +91,21 @@ export const api = {
   cancelDownload: (id: string) => invoke<void>("cancel_download", { id }),
   deleteModel: (id: string) => invoke<void>("delete_model", { id }),
   dataDir: () => invoke<string>("open_data_dir"),
+  mcpInfo: () => invoke<{ config_json: string; claude_cmd: string }>("mcp_info"),
 
   listInputDevices: () => invoke<string[]>("list_input_devices"),
+  recordingStatus: () => invoke<RecordingStatus | null>("recording_status"),
   startRecording: (source: RecordSource, device: string | null) =>
     invoke<void>("start_recording", { source, device }),
   pauseRecording: (paused: boolean) => invoke<void>("pause_recording", { paused }),
-  stopRecording: (discard: boolean) => invoke<Transcript | null>("stop_recording", { discard }),
+  stopRecording: (discard: boolean, title?: string) =>
+    invoke<Transcript | null>("stop_recording", { discard, title: title ?? null }),
 
   importFiles: (paths: string[]) => invoke<Transcript[]>("import_files", { paths }),
   listTranscripts: () => invoke<Transcript[]>("list_transcripts"),
   deleteTranscript: (id: string) => invoke<void>("delete_transcript", { id }),
   renameTranscript: (id: string, title: string) => invoke<void>("rename_transcript", { id, title }),
+  aiRenameTranscript: (id: string) => invoke<string>("ai_rename_transcript", { id }),
   updateSegment: (id: string, index: number, text: string) =>
     invoke<void>("update_segment", { id, index, text }),
   updateSummary: (id: string, summary: string) => invoke<void>("update_summary", { id, summary }),
@@ -103,6 +116,8 @@ export const api = {
   retranscribe: (id: string) => invoke<void>("retranscribe", { id }),
   resummarize: (id: string) => invoke<void>("resummarize", { id }),
   saveTextFile: (path: string, content: string) => invoke<void>("save_text_file", { path, content }),
+  exportAudio: (srcPath: string, destPath: string) =>
+    invoke<void>("export_audio", { srcPath, destPath }),
 };
 
 export const AUDIO_EXTENSIONS = ["mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "mp4", "mov", "mkv", "webm", "caf", "aiff"];

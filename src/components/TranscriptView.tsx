@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import {
   AlertCircle,
   Copy,
   Download,
+  FileAudio,
+  FolderOpen,
   Loader2,
   Pause,
   Pencil,
@@ -31,6 +34,15 @@ import { toast } from "./Toast";
 
 type Tab = "summary" | "transcript";
 
+function fileExt(p: string): string {
+  const m = p.split(/[\\/]/).pop()?.split(".");
+  return m && m.length > 1 ? m.pop()!.toLowerCase() : "wav";
+}
+
+function safeFileStem(s: string): string {
+  return s.replace(/[/\\:*?"<>|]/g, "_").trim() || "录音";
+}
+
 export default function TranscriptView({
   t,
   progress,
@@ -50,7 +62,9 @@ export default function TranscriptView({
   const [confirmDel, setConfirmDel] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState(0);
+  const [aiNaming, setAiNaming] = useState(false);
   const audioRef = useRef<HTMLAudioElement>(null);
+  const titleInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => setTitle(t.title), [t.title]);
   // 总结生成后自动切过去
@@ -80,8 +94,12 @@ export default function TranscriptView({
 
   const commitTitle = () => {
     const v = title.trim();
-    if (v && v !== t.title) api.renameTranscript(t.id, v);
-    else setTitle(t.title);
+    if (v && v !== t.title) {
+      api.renameTranscript(t.id, v);
+      toast("已重命名");
+    } else {
+      setTitle(t.title);
+    }
   };
 
   const commitSegment = () => {
@@ -93,13 +111,38 @@ export default function TranscriptView({
   const doExport = async (format: ExportFormat) => {
     setMenu(false);
     const path = await save({
-      defaultPath: `${t.title}.${format}`,
+      defaultPath: `${safeFileStem(t.title)}.${format}`,
       filters: [{ name: format.toUpperCase(), extensions: [format] }],
     });
     if (!path) return;
     try {
       await api.saveTextFile(path, exportContent(t, format));
-      toast("已导出");
+      toast("已导出文本");
+    } catch (e) {
+      toast(String(e), "error");
+    }
+  };
+
+  const doExportAudio = async (srcPath: string, suffix = "") => {
+    setMenu(false);
+    const ext = fileExt(srcPath);
+    const path = await save({
+      defaultPath: `${safeFileStem(t.title)}${suffix}.${ext}`,
+      filters: [{ name: `音频 (${ext.toUpperCase()})`, extensions: [ext] }],
+    });
+    if (!path) return;
+    try {
+      await api.exportAudio(srcPath, path);
+      toast("已导出音频文件");
+    } catch (e) {
+      toast(String(e), "error");
+    }
+  };
+
+  const revealAudio = async () => {
+    setMenu(false);
+    try {
+      await revealItemInDir(t.audio_path);
     } catch (e) {
       toast(String(e), "error");
     }
@@ -111,6 +154,9 @@ export default function TranscriptView({
     toast("已复制");
   };
 
+  const hasText = t.segments.length > 0;
+  const hasAudio = Boolean(t.audio_path);
+  const audioExtLabel = fileExt(t.audio_path).toUpperCase();
   const iconBtn =
     "flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] text-muted hover:bg-hover hover:text-text disabled:opacity-40";
 
@@ -120,13 +166,58 @@ export default function TranscriptView({
       <header className="relative z-20 border-b border-line px-8 pb-0 pt-12">
         <div className="flex items-start gap-4">
           <div className="min-w-0 flex-1">
-            <input
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              onBlur={commitTitle}
-              onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
-              className="w-full truncate bg-transparent text-[22px] font-semibold outline-none"
-            />
+            <div className="group flex items-center gap-1.5">
+              <input
+                ref={titleInputRef}
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                onBlur={commitTitle}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+                  if (e.key === "Escape") {
+                    setTitle(t.title);
+                    (e.target as HTMLInputElement).blur();
+                  }
+                }}
+                title="点击可修改标题"
+                className="-ml-1.5 min-w-0 flex-1 truncate rounded-lg border border-transparent bg-transparent px-1.5 py-0.5 text-[22px] font-semibold outline-none transition-colors hover:border-line hover:bg-hover/40 focus:border-accent focus:bg-panel"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  titleInputRef.current?.focus();
+                  titleInputRef.current?.select();
+                }}
+                title="手动修改标题"
+                aria-label="手动修改标题"
+                className="shrink-0 rounded-md p-1.5 text-faint opacity-70 transition-opacity hover:bg-hover hover:text-text group-hover:opacity-100"
+              >
+                <Pencil size={14} />
+              </button>
+              {hasText && (
+                <button
+                  type="button"
+                  disabled={aiNaming}
+                  onClick={async () => {
+                    setAiNaming(true);
+                    try {
+                      const next = await api.aiRenameTranscript(t.id);
+                      setTitle(next);
+                      toast(`已自动命名为「${next}」`);
+                    } catch (e) {
+                      toast(String(e), "error");
+                    } finally {
+                      setAiNaming(false);
+                    }
+                  }}
+                  title="让 AI 根据录音内容自动生成标题"
+                  aria-label="让 AI 根据录音内容自动生成标题"
+                  className="shrink-0 rounded-md p-1.5 text-faint opacity-70 transition-opacity hover:bg-hover hover:text-accent group-hover:opacity-100 disabled:opacity-50"
+                >
+                  {aiNaming ? <Loader2 size={14} className="animate-spin text-accent" /> : <Sparkles size={14} />}
+                </button>
+              )}
+            </div>
             <div className="mt-1 flex flex-wrap items-center gap-x-2 text-[12.5px] text-faint">
               <span>{fmtDate(t.created_at)}</span>
               {t.duration > 0 && <span>· {fmtDuration(t.duration)}</span>}
@@ -134,17 +225,18 @@ export default function TranscriptView({
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-0.5 pt-1">
-            <button onClick={copy} className={iconBtn} disabled={!t.segments.length} title="复制">
+            <button onClick={copy} className={iconBtn} disabled={!hasText} title="复制文本">
               <Copy size={14} />
             </button>
             <div className="relative">
-              <button onClick={() => setMenu((m) => !m)} className={iconBtn} disabled={!t.segments.length}>
+              <button onClick={() => setMenu((m) => !m)} className={iconBtn} disabled={!hasText && !hasAudio}>
                 <Download size={14} /> 导出
               </button>
               {menu && (
                 <>
                   <div className="fixed inset-0" onClick={() => setMenu(false)} />
-                  <div className="absolute right-0 top-9 w-48 rounded-xl border border-line bg-panel p-1 shadow-xl">
+                  <div className="absolute right-0 top-9 w-56 rounded-xl border border-line bg-panel p-1 shadow-xl">
+                    <div className="px-3 py-1 text-[11px] font-medium text-faint">文稿与字幕</div>
                     {(
                       [
                         ["md", "Markdown（含总结）"],
@@ -155,12 +247,51 @@ export default function TranscriptView({
                     ).map(([f, label]) => (
                       <button
                         key={f}
+                        disabled={!hasText}
                         onClick={() => doExport(f)}
-                        className="block w-full rounded-lg px-3 py-1.5 text-left text-[13px] hover:bg-hover"
+                        className="block w-full rounded-lg px-3 py-1.5 text-left text-[13px] hover:bg-hover disabled:pointer-events-none disabled:opacity-40"
                       >
                         {label}
                       </button>
                     ))}
+                    {hasAudio && (
+                      <>
+                        <div className="my-1 border-t border-line" />
+                        <div className="px-3 py-1 text-[11px] font-medium text-faint">原始音频</div>
+                        <button
+                          onClick={() => doExportAudio(t.audio_path)}
+                          className="flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-[13px] hover:bg-hover"
+                        >
+                          <FileAudio size={13.5} className="text-muted" />
+                          <span>导出音频（{audioExtLabel}）</span>
+                        </button>
+                        {t.tracks.length === 2 && (
+                          <>
+                            <button
+                              onClick={() => doExportAudio(t.tracks[0], " - 麦克风")}
+                              className="flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-[13px] hover:bg-hover"
+                            >
+                              <FileAudio size={13.5} className="text-muted" />
+                              <span>导出分轨：麦克风（我）</span>
+                            </button>
+                            <button
+                              onClick={() => doExportAudio(t.tracks[1], " - 系统声音")}
+                              className="flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-[13px] hover:bg-hover"
+                            >
+                              <FileAudio size={13.5} className="text-muted" />
+                              <span>导出分轨：系统声音（对方）</span>
+                            </button>
+                          </>
+                        )}
+                        <button
+                          onClick={revealAudio}
+                          className="flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-[13px] text-muted hover:bg-hover hover:text-text"
+                        >
+                          <FolderOpen size={13.5} />
+                          <span>在访达中显示原音频</span>
+                        </button>
+                      </>
+                    )}
                   </div>
                 </>
               )}
@@ -387,6 +518,16 @@ export default function TranscriptView({
           className="flex-1 accent-[var(--accent)]"
         />
         <span className="w-12 text-right font-mono text-[12px] tabular-nums text-faint">{fmtClock(t.duration)}</span>
+        {hasAudio && (
+          <button
+            onClick={() => doExportAudio(t.audio_path)}
+            title="导出原始音频文件"
+            aria-label="导出原始音频文件"
+            className="rounded-lg p-1.5 text-muted hover:bg-hover hover:text-text"
+          >
+            <Download size={14} />
+          </button>
+        )}
         <audio
           ref={audioRef}
           src={src}

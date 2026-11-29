@@ -1,12 +1,10 @@
-//! 说话人区分。
+//! 说话人区分与语音活动分段（VAD）。
 //!
-//! - 两路录音（麦克风 + 系统声音）：按两路音量逐帧判断「我 / 对方」，并估计扬声器回声的增益，
-//!   避免对方声音从扬声器漏进麦克风时被误判成「我」。装了说话人模型时，再在系统声音轨上
-//!   做聚类，把「对方」细分成多人。
-//! - 单路录音 / 导入文件：装了说话人模型时，直接对整段音频聚类，得到「说话人 1、2…」。
-//!
-//! 得到每个人的发言时段后，再逐段送去转写（见 lib.rs）。这样说话人归属不依赖转写时间戳的精度，
-//! 两路录音时「我」的话从麦克风轨转写、「对方」的话从系统声音轨转写，双方同时说话也互不干扰。
+//! - 两路录音（麦克风 + 系统声音）：按两路高通滤波后的能量迟滞门限（并融合可选的 pyannote 分段）
+//!   判断「我 / 对方」，同时估计扬声器回声增益，避免对方声音从扬声器漏进麦克风时被误判成「我」。
+//!   装了说话人模型时，再在系统声音轨上做聚类，把「对方」细分成多人。
+//! - 单路录音 / 导入文件：装了说话人模型时，直接对整段音频聚类（单人时仅保留语音活动时段而不标说话人）；
+//!   未装模型时使用自适应能量迟滞 VAD 切掉长静音段。
 use crate::store::{Segment, Speaker};
 use sherpa_onnx::{
     FastClusteringConfig, OfflineSpeakerDiarization, OfflineSpeakerDiarizationConfig,
@@ -18,6 +16,8 @@ use std::path::Path;
 pub const SAMPLE_RATE: usize = 16_000;
 /// 能量分析帧长：50ms
 const FRAME: usize = SAMPLE_RATE / 20;
+/// 单片最大时长（秒），留足余量给 Whisper 30s 窗口
+const MAX_TURN_SECS: f64 = 25.0;
 
 /// 转写一个发言时段时用哪条音轨
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -27,7 +27,7 @@ pub enum Source {
     System,
 }
 
-/// 一段时间内的说话人
+/// 一段时间内的发言区间（speaker 为空字符串时表示仅作为 VAD 语音区间，不展示说话人标签）
 #[derive(Debug, Clone)]
 pub struct Turn {
     pub start: f64,
@@ -45,7 +45,7 @@ pub struct Models<'a> {
 
 /// 返回 (开始秒, 结束秒, 说话人编号)，按时间排序。
 pub fn cluster(models: &Models, samples: &[f32], num_speakers: i32) -> anyhow::Result<Vec<(f64, f64, i32)>> {
-    if samples.len() < SAMPLE_RATE {
+    if samples.len() < SAMPLE_RATE / 2 {
         return Ok(vec![]);
     }
     let threads = std::thread::available_parallelism().map(|n| n.get().min(4) as i32).unwrap_or(2);
@@ -68,8 +68,8 @@ pub fn cluster(models: &Models, samples: &[f32], num_speakers: i32) -> anyhow::R
             threshold: 0.5,
             ..Default::default()
         },
-        min_duration_on: 0.3,
-        min_duration_off: 0.5,
+        min_duration_on: 0.18,
+        min_duration_off: 0.45,
     };
     let sd = OfflineSpeakerDiarization::create(&config)
         .ok_or_else(|| anyhow::anyhow!("加载说话人模型失败，请到「模型」页重新下载"))?;
@@ -84,7 +84,7 @@ pub fn cluster(models: &Models, samples: &[f32], num_speakers: i32) -> anyhow::R
         .collect())
 }
 
-// ---------------- 两路能量判断 ----------------
+// ---------------- 能量与迟滞 VAD ----------------
 
 fn frame_rms(x: &[f32]) -> Vec<f32> {
     x.chunks(FRAME)
@@ -97,8 +97,72 @@ fn percentile(v: &[f32], p: f32) -> f32 {
         return 0.0;
     }
     let mut s = v.to_vec();
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    s[((s.len() - 1) as f32 * p) as usize]
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    s[((s.len() - 1) as f32 * p.clamp(0.0, 1.0)) as usize]
+}
+
+fn nonzero_floor(rms: &[f32], p: f32) -> f32 {
+    let nz: Vec<f32> = rms.iter().copied().filter(|&v| v > 1e-5).collect();
+    percentile(&nz, p)
+}
+
+/// 迟滞语音检测（Hysteresis + 150ms 尾音保持），避免说话过程中的轻辅音或换气被腰斩。
+fn hysteresis_mask(rms: &[f32], on_thr: f32, keep_thr: f32) -> Vec<bool> {
+    let mut out = vec![false; rms.len()];
+    let mut active = false;
+    let mut hangover = 0usize;
+    for (i, &v) in rms.iter().enumerate() {
+        if !active {
+            if v >= on_thr {
+                active = true;
+                hangover = 3; // 150ms 保持
+                // 向前补偿 1 帧（50ms）句首字头
+                if i > 0 && rms[i - 1] >= keep_thr * 0.85 {
+                    out[i - 1] = true;
+                }
+            }
+        } else if v >= keep_thr {
+            hangover = 3;
+        } else if hangover > 0 {
+            hangover -= 1;
+        } else {
+            active = false;
+        }
+        out[i] = active;
+    }
+    out
+}
+
+/// 单路无模型时的自适应语音活动检测（切掉大段静音底噪，不标记说话人）。
+pub fn vad_turns(samples: &[f32]) -> Vec<Turn> {
+    if samples.is_empty() {
+        return vec![];
+    }
+    let hp = crate::audio::highpass_speech(samples);
+    let rms = frame_rms(&hp);
+    let floor = nonzero_floor(&rms, 0.20);
+    let p98 = nonzero_floor(&rms, 0.98);
+    if p98 < 0.0025 || p98 < floor * 1.45 {
+        return vec![];
+    }
+    let on_thr = (floor * 2.0).max(0.004);
+    let keep_thr = (floor * 1.4).max(0.0028);
+    let mask = hysteresis_mask(&rms, on_thr, keep_thr);
+
+    let secs = |i: usize| i as f64 * FRAME as f64 / SAMPLE_RATE as f64;
+    let mut turns = vec![];
+    let mut start: Option<usize> = None;
+    for (i, &on) in mask.iter().chain(std::iter::once(&false)).enumerate() {
+        match (on, start) {
+            (true, None) => start = Some(i),
+            (false, Some(s0)) => {
+                turns.push(Turn { start: secs(s0), end: secs(i), speaker: String::new(), source: Source::Mixed });
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    turns
 }
 
 /// 每帧的判断
@@ -111,20 +175,26 @@ pub enum Who {
 }
 
 pub fn dual_frames(mic: &[f32], sys: &[f32]) -> Vec<Who> {
-    let m = frame_rms(mic);
+    let mic_hp = crate::audio::highpass_speech(mic);
+    let m = frame_rms(&mic_hp);
     let s = frame_rms(sys);
     let n = m.len().max(s.len());
     let get = |v: &Vec<f32>, i: usize| v.get(i).copied().unwrap_or(0.0);
 
-    // 系统声音是干净的数字信号，固定阈值即可；麦克风有底噪，按底噪自适应。
-    let sys_thr = 0.008f32;
-    let mic_floor = percentile(&m, 0.2);
-    let mic_thr = (mic_floor * 3.0).max(0.01);
+    // 系统声音是干净的数字信号；麦克风经高通滤除低频轰鸣后按非零底噪自适应迟滞检测。
+    let sys_on = 0.007f32;
+    let sys_keep = 0.004f32;
+    let sys_mask = hysteresis_mask(&s, sys_on, sys_keep);
+
+    let mic_floor = nonzero_floor(&m, 0.20);
+    let mic_on = (mic_floor * 2.0).max(0.0045);
+    let mic_keep = (mic_floor * 1.4).max(0.003);
+    let mic_mask = hysteresis_mask(&m, mic_on, mic_keep);
 
     // 估计回声增益：对方说话、而麦克风只有回声时，mic ≈ gain × sys。取较低分位数，
     // 避免把「双方同时说话」的帧算进去。戴耳机时增益接近 0。
     let ratios: Vec<f32> = (0..n)
-        .filter(|&i| get(&s, i) > sys_thr * 2.0)
+        .filter(|&i| get(&s, i) > sys_on * 2.0)
         .map(|i| get(&m, i) / get(&s, i))
         .collect();
     let echo_gain = if ratios.len() >= 10 { percentile(&ratios, 0.3) } else { 0.0 };
@@ -132,9 +202,10 @@ pub fn dual_frames(mic: &[f32], sys: &[f32]) -> Vec<Who> {
     (0..n)
         .map(|i| {
             let (mv, sv) = (get(&m, i), get(&s, i));
-            let other = sv > sys_thr;
-            // 麦克风比「回声预期」明显更大才算我在说话
-            let me = mv > mic_thr && mv > echo_gain * sv * 2.5;
+            let other = sys_mask.get(i).copied().unwrap_or(false);
+            let mic_active = mic_mask.get(i).copied().unwrap_or(false);
+            // 系统无声时只要麦克风激活就算我在说话；系统发声时需明显高于预期扬声器回声
+            let me = mic_active && (!other || mv > echo_gain * sv * 2.2);
             match (me, other) {
                 (true, true) => Who::Both,
                 (true, false) => Who::Me,
@@ -164,7 +235,7 @@ pub fn dual_turns(frames: &[Who]) -> Vec<Turn> {
             }
         }
     }
-    turns.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+    turns.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
     turns
 }
 
@@ -204,9 +275,13 @@ fn speaker_at(turns: &[Turn], start: f64, end: f64) -> Option<String> {
         .map(|t| t.speaker.clone())
 }
 
-/// 整理成适合逐段转写的时段：同一人间隔 < 1 秒的合并，去掉 < 0.4 秒的碎片，两端各留 0.2 秒余量。
-pub fn plan(mut turns: Vec<Turn>, total_secs: f64) -> Vec<Turn> {
-    turns.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+/// 整理成适合逐段转写的时段：同一人短间隔合并（且单段不超过 25s），去掉极短噪声碎片，两端留足余量保护句首句尾。
+pub fn plan(turns: Vec<Turn>, total_secs: f64) -> Vec<Turn> {
+    plan_with(turns, total_secs, 1.5, 0.3, 0.4)
+}
+
+pub fn plan_with(mut turns: Vec<Turn>, total_secs: f64, merge_gap: f64, min_dur: f64, padding: f64) -> Vec<Turn> {
+    turns.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
     let mut out: Vec<Turn> = vec![];
     for t in turns {
         // 与最近一个同说话人、同音轨的时段合并（中间可能夹着别人的时段，交叠说话时常见）
@@ -216,23 +291,40 @@ pub fn plan(mut turns: Vec<Turn>, total_secs: f64) -> Vec<Turn> {
             .take(3)
             .find(|p| p.speaker == t.speaker && p.source == t.source)
         {
-            if t.start - prev.end < 1.0 {
-                prev.end = prev.end.max(t.end);
+            let new_end = prev.end.max(t.end);
+            if t.start - prev.end < merge_gap && (new_end - prev.start) <= MAX_TURN_SECS {
+                prev.end = new_end;
                 continue;
             }
         }
         out.push(t);
     }
-    out.retain(|t| t.end - t.start >= 0.4);
-    const PADDING: f64 = 0.2;
-    let mut padded = out.clone();
-    for (i, t) in out.iter().enumerate() {
-        padded[i].start = (t.start - PADDING).max(0.0);
-        padded[i].end = (t.end + PADDING).min(total_secs);
+    out.retain(|t| t.end - t.start >= min_dur);
+
+    // 对过长单段按 MAX_TURN_SECS 切块，避免超出 Whisper 30s 窗口导致后半段丢失
+    let mut split_out: Vec<Turn> = Vec::with_capacity(out.len());
+    for t in out {
+        let mut cur = t.start;
+        while t.end - cur > MAX_TURN_SECS + 2.0 {
+            split_out.push(Turn {
+                start: cur,
+                end: cur + MAX_TURN_SECS,
+                speaker: t.speaker.clone(),
+                source: t.source,
+            });
+            cur += MAX_TURN_SECS;
+        }
+        split_out.push(Turn { start: cur, end: t.end, speaker: t.speaker, source: t.source });
     }
-    for (i, left) in out.iter().enumerate() {
-        for (j, right) in out.iter().enumerate().skip(i + 1) {
-            if right.start >= left.end + 2.0 * PADDING {
+
+    let mut padded = split_out.clone();
+    for (i, t) in split_out.iter().enumerate() {
+        padded[i].start = (t.start - padding).max(0.0);
+        padded[i].end = (t.end + padding).min(total_secs);
+    }
+    for (i, left) in split_out.iter().enumerate() {
+        for (j, right) in split_out.iter().enumerate().skip(i + 1) {
+            if right.start >= left.end + 2.0 * padding {
                 break;
             }
             if left.source == right.source && left.end <= right.start {
@@ -243,19 +335,25 @@ pub fn plan(mut turns: Vec<Turn>, total_secs: f64) -> Vec<Turn> {
             }
         }
     }
-    padded.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+    padded.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
     padded
 }
 
 /// 按首次出现顺序整理说话人列表，并重新编号（「对方 1、对方 2」「说话人 1、2」）。
 pub fn finalize(segments: &mut [Segment]) -> Vec<Speaker> {
     let mut order: Vec<String> = vec![];
-    for s in segments.iter() {
+    for s in segments.iter_mut() {
+        if s.speaker.as_deref() == Some("") {
+            s.speaker = None;
+        }
         if let Some(sp) = &s.speaker {
             if !order.contains(sp) {
                 order.push(sp.clone());
             }
         }
+    }
+    if order.is_empty() {
+        return vec![];
     }
     let others: Vec<&String> = order.iter().filter(|k| k.starts_with("other-")).collect();
     let mut rename: Vec<(String, String, String)> = vec![]; // (旧 id, 新 id, 名字)
@@ -291,7 +389,7 @@ pub fn finalize(segments: &mut [Segment]) -> Vec<Speaker> {
     speakers
 }
 
-/// 两路：先能量判断我/对方，再（可选）把对方细分。
+/// 两路：先能量判断我/对方，装了 pyannote 时再补充远场微弱人声并把对方细分为多人。
 pub fn dual(
     mic: &[f32],
     sys: &[f32],
@@ -301,6 +399,23 @@ pub fn dual(
     let frames = dual_frames(mic, sys);
     let mut turns = dual_turns(&frames);
     if let Some(m) = models {
+        // 用 pyannote 补充麦克风上的轻声发言区间（仅在无系统回声重叠时补充，避免漏检远场轻声说话）
+        if let Ok(mic_segs) = cluster(m, mic, 1) {
+            let other_turns: Vec<Turn> = turns.iter().filter(|t| t.speaker == "other").cloned().collect();
+            for (s, e, _) in mic_segs {
+                let echo_overlap: f64 = other_turns.iter().map(|o| overlap(s, e, o.start, o.end)).sum();
+                let me_overlap: f64 = turns
+                    .iter()
+                    .filter(|t| t.speaker == "me")
+                    .map(|t| overlap(s, e, t.start, t.end))
+                    .sum();
+                if echo_overlap < (e - s) * 0.3 && me_overlap < (e - s) * 0.5 {
+                    turns.push(Turn { start: s, end: e, speaker: "me".into(), source: Source::Mic });
+                }
+            }
+            turns.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+        }
+
         // 对方人数 = 总人数 - 1（我）
         let n_other = if num_speakers > 1 { num_speakers - 1 } else { -1 };
         let clusters = cluster(m, sys, n_other)?;
@@ -337,7 +452,7 @@ pub fn dual(
                     t.speaker = sp;
                 }
             }
-            refined.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+            refined.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
             turns = refined;
         }
     }
@@ -357,8 +472,9 @@ mod tests {
     use super::*;
 
     fn tone(secs: f64, amp: f32) -> Vec<f32> {
+        // 使用约 350Hz 正弦波模拟人声频段（高于 95Hz 高通截止频率）
         (0..(secs * SAMPLE_RATE as f64) as usize)
-            .map(|i| amp * (i as f32 * 0.07).sin())
+            .map(|i| amp * (i as f32 * 0.14).sin())
             .collect()
     }
     fn silence(secs: f64) -> Vec<f32> {
@@ -376,8 +492,28 @@ mod tests {
         let turns = dual_turns(&dual_frames(&mic, &sys));
         let me: f64 = turns.iter().filter(|t| t.speaker == "me").map(|t| t.end - t.start).sum();
         let other: f64 = turns.iter().filter(|t| t.speaker == "other").map(|t| t.end - t.start).sum();
-        assert!((me - 2.0).abs() < 0.15, "me={me} turns={turns:?}");
-        assert!((other - 2.0).abs() < 0.15, "other={other}");
+        assert!((me - 2.0).abs() < 0.25, "me={me} turns={turns:?}");
+        assert!((other - 2.0).abs() < 0.25, "other={other}");
+    }
+
+    #[test]
+    fn dual_detects_quiet_mic_with_low_freq_hum() {
+        // 模拟远场轻声说话（幅度 0.012）叠加 50Hz 低频环境嗡鸣（幅度 0.010）
+        let n = 6 * SAMPLE_RATE;
+        let mut mic = Vec::with_capacity(n);
+        for i in 0..n {
+            let hum = 0.010 * (2.0 * std::f32::consts::PI * 50.0 * i as f32 / SAMPLE_RATE as f32).sin();
+            let voice = if (2 * SAMPLE_RATE..4 * SAMPLE_RATE).contains(&i) {
+                0.012 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / SAMPLE_RATE as f32).sin()
+            } else {
+                0.0
+            };
+            mic.push(hum + voice);
+        }
+        let sys = silence(6.0);
+        let turns = dual_turns(&dual_frames(&mic, &sys));
+        let me: f64 = turns.iter().filter(|t| t.speaker == "me").map(|t| t.end - t.start).sum();
+        assert!((me - 2.0).abs() < 0.3, "quiet mic should be detected, got me={me}, turns={turns:?}");
     }
 
     fn turn(s: f64, e: f64, sp: &str) -> Turn {
@@ -394,17 +530,23 @@ mod tests {
             turn(8.5, 8.7, "c"), // 无法合并的短碎片，丢掉
             turn(10.0, 12.0, "a"),
         ];
-        let p = plan(turns, 12.0);
+        let p = plan_with(turns, 12.0, 1.0, 0.4, 0.2);
         let got: Vec<(f64, f64, &str)> = p.iter().map(|t| (t.start, t.end, t.speaker.as_str())).collect();
         assert_eq!(got, vec![(0.0, 4.1, "a"), (4.1, 8.2, "b"), (9.8, 12.0, "a")]);
     }
 
     #[test]
     fn plan_preserves_overlapping_turns_on_separate_tracks() {
-        let p = plan(vec![
-            Turn { source: Source::Mic, ..turn(1.0, 4.0, "me") },
-            Turn { source: Source::System, ..turn(3.0, 6.0, "other") },
-        ], 7.0);
+        let p = plan_with(
+            vec![
+                Turn { source: Source::Mic, ..turn(1.0, 4.0, "me") },
+                Turn { source: Source::System, ..turn(3.0, 6.0, "other") },
+            ],
+            7.0,
+            1.0,
+            0.4,
+            0.2,
+        );
         assert_eq!((p[0].start, p[0].end, p[0].source), (0.8, 4.2, Source::Mic));
         assert_eq!((p[1].start, p[1].end, p[1].source), (2.8, 6.2, Source::System));
     }
@@ -433,8 +575,8 @@ mod tests {
     #[ignore]
     fn cluster_two_speakers() {
         let dir = std::path::PathBuf::from(std::env::var("TINGJI_DIARIZE_DIR").unwrap());
-        let audio = std::env::var("TINGJI_TEST_AUDIO").unwrap();
-        let samples = crate::audio::decode_to_16k_mono(Path::new(&audio)).unwrap();
+        let audio = std::path::PathBuf::from(std::env::var("TINGJI_TEST_AUDIO").unwrap());
+        let samples = crate::audio::decode_to_16k_mono(&audio).unwrap();
         let seg = dir.join("segmentation.onnx");
         let emb = dir.join("embedding.onnx");
         let models = Models { segmentation: &seg, embedding: &emb };

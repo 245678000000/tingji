@@ -1,6 +1,7 @@
 import { ReactNode, useEffect, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { Check, FolderOpen, KeyRound, Loader2, RotateCcw } from "lucide-react";
+import { Check, Copy, FolderOpen, KeyRound, Loader2, RotateCcw, Terminal } from "lucide-react";
 import type { View } from "../App";
 import { api, ModelStatus, Settings } from "../lib/api";
 import { Segmented } from "./ModelsView";
@@ -46,11 +47,13 @@ export default function SettingsView({
   const [keys, setKeys] = useState({ asr: false, llm: false });
   const [testing, setTesting] = useState(false);
   const [dataDir, setDataDir] = useState("");
+  const [mcp, setMcp] = useState<{ config_json: string; claude_cmd: string } | null>(null);
 
   useEffect(() => {
     api.listModels().then(setModels);
     api.secretStatus().then(setKeys);
     api.dataDir().then(setDataDir);
+    api.mcpInfo().then(setMcp);
   }, []);
 
   const downloaded = models.filter((m) => m.kind === "asr" && m.downloaded);
@@ -130,12 +133,12 @@ export default function SettingsView({
               ))}
             </select>
           </Row>
-          <Row label="提示词 / 词表" hint="写入人名、术语，或「使用简体中文」等，帮助模型识别" top>
+          <Row label="提示词 / 词表" hint="写入人名、产品名或专业术语，帮助模型准确拼写" top>
             <TextField
               multiline
               value={s.initial_prompt}
               onCommit={(v) => up({ initial_prompt: v })}
-              placeholder="例如：以下是普通话的句子，使用简体中文。参会人：张三、李四。"
+              placeholder="例如：会议纪要，讨论项目进度与技术方案。术语：听记、Tauri、Whisper。"
             />
           </Row>
         </Section>
@@ -210,8 +213,11 @@ export default function SettingsView({
               {testing && <Loader2 size={13} className="animate-spin" />} 测试连接
             </button>
           </Row>
-          <Row label="自动总结" hint="转写完成后自动生成">
+          <Row label="自动总结" hint="转写完成后自动生成会议纪要">
             <Toggle checked={s.auto_summary} onChange={(v) => up({ auto_summary: v })} />
+          </Row>
+          <Row label="AI 自动命名" hint="未手动起名时，根据转录内容自动生成标题（仍可随时手动修改）">
+            <Toggle checked={s.auto_title} onChange={(v) => up({ auto_title: v })} />
           </Row>
           <Row label="总结模板" top>
             <div className="w-full">
@@ -226,7 +232,71 @@ export default function SettingsView({
           </Row>
         </Section>
 
-        <Section title="数据" desc="录音、转录和模型都保存在本机这个文件夹里。API Key 保存在系统钥匙串中。">
+        <Section
+          title="AI 外部接入（MCP）"
+          desc="内置标准 MCP 服务，无需保持窗口开启即可让 Claude、Cursor、Claude Code、Antigravity 等检索会议记录或写回纪要。"
+        >
+          <Row label="MCP 配置" hint="粘贴到 AI 客户端的 mcpServers 配置中">
+            <div className="flex flex-wrap justify-end gap-2">
+              <button
+                onClick={async () => {
+                  if (!mcp) return;
+                  await navigator.clipboard.writeText(mcp.config_json);
+                  toast("已复制 MCP JSON 配置");
+                }}
+                className="flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-[12.5px] hover:bg-hover"
+              >
+                <Copy size={13} /> 复制 MCP JSON
+              </button>
+              <button
+                onClick={async () => {
+                  if (!mcp) return;
+                  await navigator.clipboard.writeText(mcp.claude_cmd);
+                  toast("已复制 Claude Code 添加命令");
+                }}
+                className="flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-[12.5px] text-muted hover:bg-hover hover:text-text"
+              >
+                <Terminal size={13} /> Claude Code 命令
+              </button>
+            </div>
+          </Row>
+          <Row label="自动同步 Markdown" hint="转写或总结后自动导出 .md，方便接入 Obsidian 或本地知识库">
+            <div className="flex min-w-0 items-center gap-2">
+              {s.export_dir ? (
+                <>
+                  <button
+                    onClick={() => revealItemInDir(s.export_dir)}
+                    className="flex max-w-[220px] items-center gap-1 truncate text-[12.5px] text-muted hover:text-accent"
+                    title={s.export_dir}
+                  >
+                    <FolderOpen size={13} className="shrink-0" />
+                    <span className="truncate">{s.export_dir}</span>
+                  </button>
+                  <button
+                    onClick={() => up({ export_dir: "" })}
+                    className="text-[12px] text-faint hover:text-danger"
+                  >
+                    关闭
+                  </button>
+                </>
+              ) : null}
+              <button
+                onClick={async () => {
+                  const dir = await open({ directory: true, multiple: false });
+                  if (typeof dir === "string" && dir) {
+                    up({ export_dir: dir });
+                    toast("已开启自动导出 Markdown");
+                  }
+                }}
+                className="shrink-0 rounded-lg border border-line px-3 py-1.5 text-[12.5px] hover:bg-hover"
+              >
+                {s.export_dir ? "更换目录" : "选择文件夹"}
+              </button>
+            </div>
+          </Row>
+        </Section>
+
+        <Section title="数据" desc="录音、转录、模型和配置都保存在本机这个文件夹里（API Key 以仅当前系统用户可读权限存放）。">
           <Row label="数据目录">
             <button
               onClick={() => revealItemInDir(dataDir)}
@@ -337,7 +407,7 @@ function KeyField({ name, saved, onSaved }: { name: "asr" | "llm"; saved: boolea
       await api.setSecret(name, v);
       setV("");
       onSaved(true);
-      toast("已保存到钥匙串");
+      toast("API Key 已保存");
     } catch (e) {
       toast(String(e), "error");
     }

@@ -128,3 +128,49 @@ pub async fn summarize(
     }
     chat(settings, key, &system, &format_transcript(segments, speakers)).await
 }
+
+fn clean_title(raw: &str) -> String {
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let stripped = line
+        .trim_start_matches('#')
+        .trim()
+        .strip_prefix("标题：")
+        .or_else(|| line.strip_prefix("标题:"))
+        .or_else(|| line.strip_prefix("Title:"))
+        .unwrap_or(line)
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’' | '《' | '》' | '「' | '」' | '`' | '*' | '。'));
+    stripped.chars().take(36).collect::<String>().trim().to_string()
+}
+
+/// 根据转录内容调用配置的 AI 模型生成简短具体的标题。
+pub async fn generate_title(
+    settings: &Settings,
+    key: Option<String>,
+    segments: &[Segment],
+    speakers: &[Speaker],
+) -> anyhow::Result<String> {
+    if segments.is_empty() {
+        anyhow::bail!("转录稿为空，无法生成标题");
+    }
+    let full = format_transcript(segments, speakers);
+    let chars: Vec<char> = full.chars().collect();
+    let excerpt = if chars.len() <= 2000 {
+        full
+    } else {
+        let head: String = chars[..1300].iter().collect();
+        let tail: String = chars[chars.len() - 700..].iter().collect();
+        format!("{head}\n...\n{tail}")
+    };
+    let system = "你是一名专业的会议记录助手。请根据下面的录音转录内容，用与内容相同的语言起一个简短、具体、一眼能认出主题的标题（建议 6～16 个字，需要时可用「·」连接类型与主题，例如「课题讨论 · 生信分析与实验合作」「项目进度与实习安排」）。只输出标题文字本身，不要加引号、书名号、句号、Markdown 符号或任何解释。";
+    let raw = chat(settings, key, system, &excerpt).await?;
+    let title = clean_title(&raw);
+    if title.is_empty() {
+        anyhow::bail!("AI 未返回有效标题");
+    }
+    Ok(title)
+}

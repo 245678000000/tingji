@@ -1,4 +1,4 @@
-//! 音频解码与重采样：任意常见音频/视频文件 -> 16kHz 单声道 f32。
+//! 音频解码、语音增强与重采样：任意常见音频/视频文件 -> 16kHz 单声道 f32。
 use std::path::Path;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
@@ -63,7 +63,115 @@ pub fn decode_to_16k_mono(path: &Path) -> anyhow::Result<Vec<f32>> {
     Ok(resample(&mono, rate, TARGET_RATE))
 }
 
-/// 线性插值重采样；降采样时先做简单的盒式低通，语音识别足够用。
+/// 二阶 Butterworth 高通滤波器（16kHz 采样率下截止约 95Hz），去除直流偏置与桌面/空调/风扇低频轰鸣。
+pub fn highpass_speech(samples: &[f32]) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let fc = 95.0f64;
+    let sr = TARGET_RATE as f64;
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    let w0 = 2.0 * std::f64::consts::PI * fc / sr;
+    let cosw = w0.cos();
+    let alpha = w0.sin() / (2.0 * q);
+    let a0 = 1.0 + alpha;
+    let b0 = ((1.0 + cosw) * 0.5) / a0;
+    let b1 = -(1.0 + cosw) / a0;
+    let b2 = ((1.0 + cosw) * 0.5) / a0;
+    let a1 = (-2.0 * cosw) / a0;
+    let a2 = (1.0 - alpha) / a0;
+
+    let mut out = Vec::with_capacity(samples.len());
+    let (mut x1, mut x2, mut y1, mut y2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for &s in samples {
+        let x0 = s as f64;
+        let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1;
+        x1 = x0;
+        y2 = y1;
+        y1 = y0;
+        out.push(y0 as f32);
+    }
+    out
+}
+
+fn soft_limit(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= 0.8 {
+        x
+    } else {
+        x.signum() * (0.8 + 0.19 * ((a - 0.8) / 0.2).tanh())
+    }
+}
+
+fn sorted_percentile(sorted: &[f32], p: f32) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f32 * p.clamp(0.0, 1.0)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+/// 针对远场/轻声录音的语音增强：先高通滤除低频底噪，再将有效语音段 RMS 自适应拉升至约 -19 dBFS，
+/// 同时限制底噪放大上限并使用软限幅避免削波失真。已是正常音量的音频几乎不改变幅度。
+pub fn enhance_speech(samples: &[f32]) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let mut hp = highpass_speech(samples);
+    let peak = hp.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    if peak < 1e-4 {
+        return hp;
+    }
+
+    // 按 50ms（800 采样点）统计非静音填充帧的 RMS
+    const FRAME: usize = (TARGET_RATE as usize) / 20;
+    let mut frame_rms: Vec<f32> = hp
+        .chunks(FRAME)
+        .filter_map(|c| {
+            let e = (c.iter().map(|&v| v * v).sum::<f32>() / c.len() as f32).sqrt();
+            (e > 1e-5).then_some(e)
+        })
+        .collect();
+    if frame_rms.is_empty() {
+        return hp;
+    }
+    frame_rms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+    let floor = sorted_percentile(&frame_rms, 0.20);
+    let p95 = sorted_percentile(&frame_rms, 0.95);
+    let p98 = sorted_percentile(&frame_rms, 0.98);
+
+    // 明显高于底噪的候选人声帧
+    let active_thr = (floor * 1.55).max(0.0022);
+    let active: Vec<f32> = frame_rms.iter().copied().filter(|&r| r >= active_thr).collect();
+    if active.is_empty() && p98 < 0.003 {
+        // 整段几乎只有均匀极微弱底噪，不做大幅拉升以免诱发 Whisper 幻觉
+        return hp;
+    }
+
+    let speech_rms = if !active.is_empty() {
+        sorted_percentile(&active, 0.75)
+    } else {
+        p95.max(1e-4)
+    };
+
+    // 目标人声 RMS 0.11（约 -19 dBFS），最大增益 18x（约 +25 dB），同时约束底噪不超过 0.032（约 -30 dBFS）
+    let target_rms = 0.11f32;
+    let mut gain = (target_rms / speech_rms.max(1e-4)).clamp(1.0, 18.0);
+    if floor > 1e-4 {
+        gain = gain.min((0.032 / floor).max(1.0));
+    }
+
+    if (gain - 1.0).abs() > 0.05 {
+        for s in &mut hp {
+            *s = soft_limit(*s * gain);
+        }
+    }
+    hp
+}
+
+/// 线性插值重采样；降采样时先做盒式抗混叠滤波。
 pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || input.is_empty() {
         return input.to_vec();

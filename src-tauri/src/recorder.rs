@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
-#[derive(Debug, Clone, Copy, serde::Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
     Mic,
@@ -48,7 +48,7 @@ impl Clock {
     fn new() -> Self {
         Self { start: Instant::now(), paused: AtomicBool::new(false), paused_us: AtomicU64::new(0), paused_at: Mutex::new(None) }
     }
-    fn is_paused(&self) -> bool {
+    pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
     }
     pub fn set_paused(&self, p: bool) {
@@ -64,7 +64,7 @@ impl Clock {
         self.paused.store(p, Ordering::Relaxed);
     }
     /// 有效录音时长（秒）
-    fn active_secs(&self) -> f64 {
+    pub fn active_secs(&self) -> f64 {
         let paused_now = self.paused_at.lock().unwrap().map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
         let total = self.start.elapsed().as_micros() as u64;
         total.saturating_sub(self.paused_us.load(Ordering::Relaxed) + paused_now) as f64 / 1e6
@@ -75,6 +75,8 @@ pub struct Recording {
     stop_tx: mpsc::Sender<()>,
     handle: JoinHandle<Captured>,
     pub clock: Arc<Clock>,
+    pub source: Source,
+    pub device: Option<String>,
 }
 
 #[derive(Default)]
@@ -224,6 +226,7 @@ pub fn start(app: AppHandle, source: Source, mic_device: Option<String>) -> anyh
     let clock = Arc::new(Clock::new());
     let clock_t = clock.clone();
 
+    let dev_saved = mic_device.clone();
     let handle = std::thread::spawn(move || -> Captured {
         let setup = || -> anyhow::Result<(Option<Tap>, Option<Tap>)> {
             // 先开系统声音：它更容易因为权限/系统版本失败，失败时不必再占用麦克风。
@@ -269,7 +272,7 @@ pub fn start(app: AppHandle, source: Source, mic_device: Option<String>) -> anyh
     ready_rx
         .recv()
         .map_err(|_| anyhow::anyhow!("录音线程意外退出"))??;
-    Ok(Recording { stop_tx, handle, clock })
+    Ok(Recording { stop_tx, handle, clock, source, device: dev_saved })
 }
 
 impl Recording {
