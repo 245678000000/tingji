@@ -63,36 +63,116 @@ pub fn decode_to_16k_mono(path: &Path) -> anyhow::Result<Vec<f32>> {
     Ok(resample(&mono, rate, TARGET_RATE))
 }
 
+/// 有状态的二阶 Butterworth 高通滤波器（16kHz 采样率下截止约 95Hz），支持跨块连续处理无边界爆音。
+pub struct Highpass95 {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+}
+
+impl Highpass95 {
+    pub fn new() -> Self {
+        let fc = 95.0f64;
+        let sr = TARGET_RATE as f64;
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+        let w0 = 2.0 * std::f64::consts::PI * fc / sr;
+        let cosw = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 + cosw) * 0.5) / a0,
+            b1: -(1.0 + cosw) / a0,
+            b2: ((1.0 + cosw) * 0.5) / a0,
+            a1: (-2.0 * cosw) / a0,
+            a2: (1.0 - alpha) / a0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    pub fn process(&mut self, samples: &[f32]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(samples.len());
+        for &s in samples {
+            let x0 = s as f64;
+            let y0 = self.b0 * x0 + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
+            self.x2 = self.x1;
+            self.x1 = x0;
+            self.y2 = self.y1;
+            self.y1 = y0;
+            out.push(y0 as f32);
+        }
+        out
+    }
+}
+
+/// 增量流式重采样器（任意设备采样率如 48kHz / 44.1kHz -> 16kHz），跨批次保持相位连续无咔嗒声。
+pub struct StreamResampler {
+    from: u32,
+    to: u32,
+    ratio: f64,
+    pos: f64,
+    carry: Vec<f32>,
+}
+
+impl StreamResampler {
+    pub fn new(from: u32, to: u32) -> Self {
+        let from = from.max(1);
+        let to = to.max(1);
+        Self { from, to, ratio: from as f64 / to as f64, pos: 0.0, carry: Vec::new() }
+    }
+
+    pub fn push(&mut self, input: &[f32]) -> Vec<f32> {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        if self.from == self.to {
+            return input.to_vec();
+        }
+        self.carry.extend_from_slice(input);
+        let len = self.carry.len();
+        if len < 2 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let w = (self.ratio.round() as usize).max(1);
+        while self.pos + (w as f64) <= len as f64 {
+            if self.from > self.to && w > 1 {
+                let start = self.pos as usize;
+                let end = (start + w).min(len);
+                let avg = self.carry[start..end].iter().sum::<f32>() / (end - start) as f32;
+                out.push(avg);
+            } else {
+                let idx = self.pos as usize;
+                let frac = (self.pos - idx as f64) as f32;
+                let a = self.carry[idx];
+                let b = self.carry[(idx + 1).min(len - 1)];
+                out.push(a + (b - a) * frac);
+            }
+            self.pos += self.ratio;
+        }
+        let drop_n = (self.pos.floor() as usize).min(self.carry.len());
+        if drop_n > 0 {
+            self.carry.drain(..drop_n);
+            self.pos -= drop_n as f64;
+        }
+        out
+    }
+}
+
 /// 二阶 Butterworth 高通滤波器（16kHz 采样率下截止约 95Hz），去除直流偏置与桌面/空调/风扇低频轰鸣。
 pub fn highpass_speech(samples: &[f32]) -> Vec<f32> {
     if samples.is_empty() {
         return Vec::new();
     }
-    let fc = 95.0f64;
-    let sr = TARGET_RATE as f64;
-    let q = std::f64::consts::FRAC_1_SQRT_2;
-    let w0 = 2.0 * std::f64::consts::PI * fc / sr;
-    let cosw = w0.cos();
-    let alpha = w0.sin() / (2.0 * q);
-    let a0 = 1.0 + alpha;
-    let b0 = ((1.0 + cosw) * 0.5) / a0;
-    let b1 = -(1.0 + cosw) / a0;
-    let b2 = ((1.0 + cosw) * 0.5) / a0;
-    let a1 = (-2.0 * cosw) / a0;
-    let a2 = (1.0 - alpha) / a0;
-
-    let mut out = Vec::with_capacity(samples.len());
-    let (mut x1, mut x2, mut y1, mut y2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-    for &s in samples {
-        let x0 = s as f64;
-        let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-        x2 = x1;
-        x1 = x0;
-        y2 = y1;
-        y1 = y0;
-        out.push(y0 as f32);
-    }
-    out
+    Highpass95::new().process(samples)
 }
 
 fn soft_limit(x: f32) -> f32 {

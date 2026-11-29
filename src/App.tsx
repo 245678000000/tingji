@@ -97,7 +97,7 @@ export default function App() {
       <main className="relative flex min-w-0 flex-1 flex-col bg-bg">
         <div data-tauri-drag-region className="absolute inset-x-0 top-0 z-10 h-10" />
         {settings && view.kind === "new" && (
-          <NewView settings={settings} setView={setView} recorder={recorder} />
+          <NewView settings={settings} updateSettings={updateSettings} setView={setView} recorder={recorder} />
         )}
         {view.kind === "transcript" && current && (
           <TranscriptView

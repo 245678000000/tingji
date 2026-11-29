@@ -245,6 +245,21 @@ fn overlap(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 {
     (a1.min(b1) - a0.max(b0)).max(0.0)
 }
 
+/// 按时间重叠度将说话人分段归属回填到已有转写段落上（用于实时转写结束后的轻量说话人精修）。
+pub fn assign_speakers(segments: &mut [Segment], turns: &[Turn], only_speaker: Option<&str>) -> Vec<Speaker> {
+    for seg in segments.iter_mut() {
+        if let Some(filter) = only_speaker {
+            if seg.speaker.as_deref() != Some(filter) {
+                continue;
+            }
+        }
+        if let Some(sp) = speaker_at(turns, seg.start, seg.end) {
+            seg.speaker = Some(sp);
+        }
+    }
+    finalize(segments)
+}
+
 /// 区间内与各说话人重叠最多的那个；没有重叠时取时间上最近的。
 fn speaker_at(turns: &[Turn], start: f64, end: f64) -> Option<String> {
     if turns.is_empty() {

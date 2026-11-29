@@ -32,11 +32,25 @@ export interface Transcript {
 
 export type RecordSource = "both" | "mic" | "system";
 
+export interface LivePartial {
+  start: number;
+  text: string;
+  speaker?: string | null;
+}
+
+export interface LiveSnapshot {
+  segments: Segment[];
+  partials: LivePartial[];
+  error: string | null;
+}
+
 export interface RecordingStatus {
   paused: boolean;
   source: RecordSource;
   device: string | null;
   seconds: number;
+  live: boolean;
+  live_snapshot: LiveSnapshot | null;
 }
 
 export interface Settings {
@@ -95,8 +109,8 @@ export const api = {
 
   listInputDevices: () => invoke<string[]>("list_input_devices"),
   recordingStatus: () => invoke<RecordingStatus | null>("recording_status"),
-  startRecording: (source: RecordSource, device: string | null) =>
-    invoke<void>("start_recording", { source, device }),
+  startRecording: (source: RecordSource, device: string | null, live: boolean) =>
+    invoke<void>("start_recording", { source, device, live }),
   pauseRecording: (paused: boolean) => invoke<void>("pause_recording", { paused }),
   stopRecording: (discard: boolean, title?: string) =>
     invoke<Transcript | null>("stop_recording", { discard, title: title ?? null }),

@@ -1,9 +1,31 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { AlertTriangle, Mic, MonitorSpeaker, Pause, Play, Square, Trash2, Upload } from "lucide-react";
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowDown,
+  Copy,
+  Mic,
+  MonitorSpeaker,
+  Pause,
+  Play,
+  Square,
+  Trash2,
+  Upload,
+} from "lucide-react";
 import type { View } from "../App";
-import { api, AUDIO_EXTENSIONS, fmtClock, ModelStatus, RecordSource, Settings } from "../lib/api";
+import {
+  api,
+  AUDIO_EXTENSIONS,
+  fmtClock,
+  LivePartial,
+  LiveSnapshot,
+  ModelStatus,
+  RecordSource,
+  Segment,
+  Settings,
+} from "../lib/api";
 import { Segmented } from "./ModelsView";
 import { toast } from "./Toast";
 
@@ -21,21 +43,34 @@ function loadSource(): RecordSource {
   return "both";
 }
 
+function loadLiveMode(): boolean {
+  try {
+    const v = localStorage.getItem("record-live");
+    if (v === "0" || v === "false") return false;
+  } catch {}
+  return true;
+}
+
 const SOURCE_HINT: Record<RecordSource, string> = {
   both: "录下你的麦克风和电脑播放的声音（会议里其他人），适合线上会议",
   mic: "只录麦克风，适合线下会议、访谈和语音备忘",
   system: "只录电脑播放的声音，适合旁听网课、直播和视频",
 };
 
-/// 全局录音控制器（挂载在 App 顶层，保证切换页面或重载窗口时绝不丢失正在进行的录音控制状态）。
+/// 全局录音控制器（挂载在 App 顶层，保证切换页面或重载窗口时绝不丢失正在进行的录音与实时字幕状态）。
 export function useRecorder(setView: (v: View) => void) {
   const [rec, setRec] = useState<RecState>("idle");
   const [seconds, setSeconds] = useState(0);
   const [micLv, setMicLv] = useState<number[]>(silent);
   const [sysLv, setSysLv] = useState<number[]>(silent);
   const [source, setSource] = useState<RecordSource>(loadSource);
+  const [liveMode, setLiveMode] = useState<boolean>(loadLiveMode);
   const [device, setDevice] = useState<string>("");
   const [customTitle, setCustomTitle] = useState<string>("");
+  const [liveSegments, setLiveSegments] = useState<Segment[]>([]);
+  const [livePartials, setLivePartials] = useState<LivePartial[]>([]);
+  const [liveError, setLiveError] = useState<string | null>(null);
+
   const recRef = useRef(rec);
   recRef.current = rec;
   const titleRef = useRef(customTitle);
@@ -48,6 +83,12 @@ export function useRecorder(setView: (v: View) => void) {
         setSource(st.source);
         setDevice(st.device ?? "");
         setSeconds(st.seconds);
+        setLiveMode(st.live);
+        if (st.live_snapshot) {
+          setLiveSegments(st.live_snapshot.segments);
+          setLivePartials(st.live_snapshot.partials);
+          setLiveError(st.live_snapshot.error);
+        }
         setRec((cur) => (cur === "stopping" ? cur : st.paused ? "paused" : "recording"));
       } else {
         setRec((cur) => (cur === "stopping" ? cur : "idle"));
@@ -57,7 +98,7 @@ export function useRecorder(setView: (v: View) => void) {
 
   useEffect(() => {
     syncBackend();
-    const un = listen<Level>("record-level", ({ payload }) => {
+    const unLevel = listen<Level>("record-level", ({ payload }) => {
       setSeconds(payload.seconds);
       // 若前端状态意外处于 idle 但收到了后端实时录音电平，自动恢复为 recording 状态
       if (recRef.current === "idle") {
@@ -68,8 +109,14 @@ export function useRecorder(setView: (v: View) => void) {
       setMicLv((l) => [...l.slice(1), shape(payload.mic)]);
       setSysLv((l) => [...l.slice(1), shape(payload.system)]);
     });
+    const unLive = listen<LiveSnapshot>("live-transcript", ({ payload }) => {
+      setLiveSegments(payload.segments);
+      setLivePartials(payload.partials);
+      setLiveError(payload.error);
+    });
     return () => {
-      un.then((f) => f());
+      unLevel.then((f) => f());
+      unLive.then((f) => f());
     };
   }, [syncBackend]);
 
@@ -80,9 +127,19 @@ export function useRecorder(setView: (v: View) => void) {
     } catch {}
   }, []);
 
+  const pickLiveMode = useCallback((v: boolean) => {
+    setLiveMode(v);
+    try {
+      localStorage.setItem("record-live", v ? "1" : "0");
+    } catch {}
+  }, []);
+
   const start = useCallback(async () => {
     try {
-      await api.startRecording(source, device || null);
+      setLiveSegments([]);
+      setLivePartials([]);
+      setLiveError(null);
+      await api.startRecording(source, device || null, liveMode);
       setSeconds(0);
       setMicLv(silent());
       setSysLv(silent());
@@ -92,7 +149,7 @@ export function useRecorder(setView: (v: View) => void) {
       await syncBackend();
       toast(String(e), "error");
     }
-  }, [source, device, syncBackend]);
+  }, [source, device, liveMode, syncBackend]);
 
   const stop = useCallback(
     async (discard: boolean) => {
@@ -104,6 +161,9 @@ export function useRecorder(setView: (v: View) => void) {
         setMicLv(silent());
         setSysLv(silent());
         setCustomTitle("");
+        setLiveSegments([]);
+        setLivePartials([]);
+        setLiveError(null);
         if (t) setView({ kind: "transcript", id: t.id });
       } catch (e) {
         await syncBackend();
@@ -125,11 +185,16 @@ export function useRecorder(setView: (v: View) => void) {
     micLv,
     sysLv,
     source,
+    liveMode,
     device,
     setDevice,
     customTitle,
     setCustomTitle,
+    liveSegments,
+    livePartials,
+    liveError,
     pickSource,
+    pickLiveMode,
     start,
     stop,
     togglePause,
@@ -140,10 +205,12 @@ export type RecorderController = ReturnType<typeof useRecorder>;
 
 export default function NewView({
   settings,
+  updateSettings,
   setView,
   recorder,
 }: {
   settings: Settings;
+  updateSettings: (p: Partial<Settings>) => void;
   setView: (v: View) => void;
   recorder: RecorderController;
 }) {
@@ -153,11 +220,16 @@ export default function NewView({
     micLv,
     sysLv,
     source,
+    liveMode,
     device,
     setDevice,
     customTitle,
     setCustomTitle,
+    liveSegments,
+    livePartials,
+    liveError,
     pickSource,
+    pickLiveMode,
     start,
     stop,
     togglePause,
@@ -171,11 +243,13 @@ export default function NewView({
   }, []);
 
   const localModel = models.find((m) => m.id === settings.local_model);
+  const svDownloaded = models.some((m) => m.id === "sense-voice-small" && m.downloaded);
   const engineReady = settings.asr_engine === "api" || localModel?.downloaded;
   const engineLabel =
     settings.asr_engine === "api"
       ? `云端 API · ${settings.asr_api_model}`
       : `本地 · ${localModel?.name ?? settings.local_model}`;
+  const isSenseVoice = settings.asr_engine === "local" && settings.local_model === "sense-voice-small";
 
   const pick = async () => {
     const sel = await open({ multiple: true, filters: [{ name: "音频 / 视频", extensions: AUDIO_EXTENSIONS }] });
@@ -231,6 +305,39 @@ export default function NewView({
           </div>
           <p className="mt-2 text-[12px] text-faint">{SOURCE_HINT[source]}</p>
 
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+            <div className={active ? "pointer-events-none opacity-50" : ""}>
+              <Segmented
+                value={liveMode ? "live" : "record"}
+                onChange={(v) => pickLiveMode(v === "live")}
+                options={[
+                  ["live", "实时转写"],
+                  ["record", "纯录音"],
+                ]}
+              />
+            </div>
+            <span className="flex items-center gap-2 text-[11.5px] text-faint">
+              <span>
+                {liveMode
+                  ? isSenseVoice
+                    ? "本地极速流式出字（延迟 ~0.3s）"
+                    : settings.asr_engine === "api"
+                      ? "云端 API 按句受网速影响（约 1~3s）"
+                      : "每说完一句自动更新"
+                  : "录音时不跑识别，结束再转写"}
+              </span>
+              {liveMode && !isSenseVoice && svDownloaded && !active && (
+                <button
+                  type="button"
+                  onClick={() => updateSettings({ asr_engine: "local", local_model: "sense-voice-small" })}
+                  className="rounded-md bg-accent-soft px-2 py-0.5 font-medium text-accent hover:opacity-85"
+                >
+                  切回本地极速
+                </button>
+              )}
+            </span>
+          </div>
+
           <input
             value={customTitle}
             onChange={(e) => setCustomTitle(e.target.value)}
@@ -238,7 +345,7 @@ export default function NewView({
             className="mt-3.5 w-full rounded-lg border border-line bg-bg/60 px-3 py-1.5 text-[13px] outline-none transition-colors placeholder:text-faint focus:border-accent"
           />
 
-          <div className="relative my-6 flex h-20 flex-col justify-center">
+          <div className="relative my-5 flex h-20 flex-col justify-center">
             {showMic && (
               <Wave values={micLv} active={active} up={showSys} color="bg-accent" />
             )}
@@ -328,9 +435,19 @@ export default function NewView({
             )}
           </div>
           <p className="mt-4 text-center text-[12px] text-faint">
-            {active ? "点红色按钮结束，会自动转写" : "点击开始录音"}
+            {active ? (liveMode ? "点红色按钮结束，立刻出稿" : "点红色按钮结束，会自动转写") : "点击开始录音"}
           </p>
         </div>
+
+        {/* 实时字幕面板 */}
+        {active && liveMode && (
+          <LiveTranscriptPanel
+            rec={rec}
+            segments={liveSegments}
+            partials={livePartials}
+            error={liveError}
+          />
+        )}
 
         {/* 导入 */}
         <button
@@ -350,6 +467,145 @@ export default function NewView({
           </button>
         </div>
       </div>
+    </div>
+  );
+}
+
+function LiveSpeakerBadge({ speaker }: { speaker?: string | null }) {
+  if (!speaker) return null;
+  const isMe = speaker === "me";
+  return (
+    <span
+      className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium ${
+        isMe ? "bg-accent-soft text-accent" : "bg-sky-500/12 text-sky-600"
+      }`}
+    >
+      {isMe ? "我" : "对方"}
+    </span>
+  );
+}
+
+function LiveTranscriptPanel({
+  rec,
+  segments,
+  partials,
+  error,
+}: {
+  rec: RecState;
+  segments: Segment[];
+  partials: LivePartial[];
+  error: string | null;
+}) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [stickBottom, setStickBottom] = useState(true);
+
+  const scrollToBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    setStickBottom(true);
+  }, []);
+
+  useEffect(() => {
+    if (stickBottom) {
+      const el = scrollRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    }
+  }, [segments, partials, stickBottom]);
+
+  const onScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
+    setStickBottom(nearBottom);
+  };
+
+  const copyLive = async () => {
+    const lines = segments.map((s) => {
+      const who = s.speaker === "me" ? "我：" : s.speaker === "other" ? "对方：" : "";
+      return `[${fmtClock(s.start)}] ${who}${s.text}`;
+    });
+    for (const p of partials) {
+      const who = p.speaker === "me" ? "我：" : p.speaker === "other" ? "对方：" : "";
+      lines.push(`[${fmtClock(p.start)}] ${who}${p.text}`);
+    }
+    if (!lines.length) return;
+    await navigator.clipboard.writeText(lines.join("\n"));
+    toast("已复制当前实时文本");
+  };
+
+  const empty = segments.length === 0 && partials.length === 0;
+
+  return (
+    <div className="relative mt-4 rounded-2xl border border-line bg-panel shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
+      <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
+        <div className="flex items-center gap-2 text-[12.5px] font-medium">
+          <span
+            className={`h-2 w-2 rounded-full ${
+              rec === "recording" ? "animate-pulse bg-emerald-500" : "bg-amber-500"
+            }`}
+          />
+          <span>实时转写</span>
+          {segments.length > 0 && <span className="text-faint">· {segments.length} 句</span>}
+        </div>
+        <button
+          type="button"
+          onClick={copyLive}
+          disabled={empty}
+          className="flex items-center gap-1 rounded-md px-2 py-1 text-[12px] text-muted hover:bg-hover hover:text-text disabled:opacity-40"
+        >
+          <Copy size={12.5} /> 复制
+        </button>
+      </div>
+
+      {error && (
+        <div className="flex items-center gap-2 border-b border-line bg-danger/10 px-4 py-2 text-[12px] text-danger">
+          <AlertCircle size={13.5} className="shrink-0" />
+          <span className="truncate">{error}</span>
+        </div>
+      )}
+
+      <div ref={scrollRef} onScroll={onScroll} className="h-60 overflow-y-auto px-4 py-3">
+        {empty ? (
+          <p className="flex h-full items-center justify-center text-[12.5px] text-faint">
+            {rec === "paused" ? "录音已暂停" : "正在聆听，说完一句后文字会实时显示在这里…"}
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {segments.map((s, i) => (
+              <div key={i} className="flex items-baseline gap-2.5 text-[13.5px] leading-relaxed">
+                <span className="w-11 shrink-0 font-mono text-[11.5px] tabular-nums text-faint">
+                  {fmtClock(s.start)}
+                </span>
+                <LiveSpeakerBadge speaker={s.speaker} />
+                <span className="selectable flex-1 text-text">{s.text}</span>
+              </div>
+            ))}
+            {partials.map((p, i) => (
+              <div key={`p-${i}`} className="flex items-baseline gap-2.5 text-[13.5px] italic leading-relaxed text-muted">
+                <span className="w-11 shrink-0 font-mono text-[11.5px] tabular-nums text-faint">
+                  {fmtClock(p.start)}
+                </span>
+                <LiveSpeakerBadge speaker={p.speaker} />
+                <span className="flex-1">
+                  {p.text}
+                  <span className="ml-0.5 inline-block h-3.5 w-[2px] animate-pulse bg-accent align-middle" />
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {!stickBottom && (
+        <button
+          type="button"
+          onClick={scrollToBottom}
+          className="absolute bottom-3 right-4 flex items-center gap-1 rounded-full border border-line bg-panel px-2.5 py-1 text-[11.5px] text-muted shadow-md hover:text-text"
+        >
+          <ArrowDown size={12} /> 回到底部
+        </button>
+      )}
     </div>
   );
 }

@@ -1,5 +1,6 @@
 mod audio;
 mod diarize;
+mod live;
 mod llm;
 pub mod mcp;
 mod models;
@@ -20,6 +21,7 @@ pub struct AppState {
     base: PathBuf,
     downloads: models::Downloads,
     recorder: recorder::RecorderState,
+    live: std::sync::Mutex<Option<live::LiveSession>>,
     whisper: Arc<transcribe::WhisperCache>,
     sense_voice: Arc<transcribe::SenseVoiceCache>,
     /// 同一时间只跑一个转写任务，避免 GPU/内存争用。
@@ -193,15 +195,22 @@ struct RecordingStatus {
     source: recorder::Source,
     device: Option<String>,
     seconds: f64,
+    live: bool,
+    live_snapshot: Option<live::LiveSnapshot>,
 }
 
 #[tauri::command]
 fn recording_status(state: State<AppState>) -> Option<RecordingStatus> {
-    state.recorder.0.lock().unwrap().as_ref().map(|r| RecordingStatus {
+    let rec_guard = state.recorder.0.lock().unwrap();
+    let r = rec_guard.as_ref()?;
+    let live_snap = state.live.lock().unwrap().as_ref().map(|l| l.snapshot());
+    Some(RecordingStatus {
         paused: r.clock.is_paused(),
         source: r.source,
         device: r.device.clone(),
         seconds: r.clock.active_secs(),
+        live: live_snap.is_some(),
+        live_snapshot: live_snap,
     })
 }
 
@@ -211,12 +220,28 @@ fn start_recording(
     state: State<AppState>,
     source: recorder::Source,
     device: Option<String>,
+    live: Option<bool>,
 ) -> Res<()> {
     let mut slot = state.recorder.0.lock().unwrap();
     if slot.is_some() {
         return Err("已经在录音了".into());
     }
-    *slot = Some(recorder::start(app, source, device).map_err(err)?);
+    let rec = recorder::start(app.clone(), source, device).map_err(err)?;
+    let mut live_slot = state.live.lock().unwrap();
+    if live.unwrap_or(false) {
+        *live_slot = Some(live::start_session(
+            app,
+            state.base.clone(),
+            state.whisper.clone(),
+            state.sense_voice.clone(),
+            rec.clock.clone(),
+            rec.mic_live.clone(),
+            rec.sys_live.clone(),
+        ));
+    } else {
+        *live_slot = None;
+    }
+    *slot = Some(rec);
     Ok(())
 }
 
@@ -228,14 +253,26 @@ fn pause_recording(state: State<AppState>, paused: bool) {
 }
 
 #[tauri::command]
-fn stop_recording(
+async fn stop_recording(
     app: AppHandle,
-    state: State<AppState>,
+    state: State<'_, AppState>,
     discard: bool,
     title: Option<String>,
 ) -> Res<Option<Transcript>> {
-    let rec = state.recorder.0.lock().unwrap().take().ok_or("当前没有在录音")?;
-    let captured = rec.stop().map_err(err)?;
+    // 严格在同步块内取出并释放锁，绝不跨 .await 持有 MutexGuard
+    let (rec, live_sess) = {
+        let rec = state.recorder.0.lock().unwrap().take().ok_or("当前没有在录音")?;
+        let live_sess = state.live.lock().unwrap().take();
+        (rec, live_sess)
+    };
+    let captured = tokio::task::spawn_blocking(move || rec.stop())
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+    let mut live_segments = match live_sess {
+        Some(sess) => sess.finish(discard).await,
+        None => vec![],
+    };
     if discard {
         return Ok(None);
     }
@@ -270,13 +307,48 @@ fn stop_recording(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| now_title("录音"));
+    let duration = samples.len() as f64 / audio::TARGET_RATE as f64;
+    let s = settings::load(&state.base);
+
+    if !live_segments.is_empty() {
+        let engine = engine_label(&s);
+        let speakers = diarize::finalize(&mut live_segments);
+        let has_diarize_model = models::is_downloaded(&state.base, models::DIARIZE_ID);
+        let need_refine = s.diarize
+            && has_diarize_model
+            && (tracks.is_empty() || live_segments.iter().any(|seg| seg.speaker.as_deref() == Some("other")));
+
+        let t = Transcript {
+            id,
+            title: final_title,
+            created_at: chrono::Local::now().to_rfc3339(),
+            source: "recording".into(),
+            audio_path: path.to_string_lossy().to_string(),
+            duration,
+            status: "done".into(),
+            error: None,
+            engine,
+            segments: live_segments,
+            summary: None,
+            tracks,
+            speakers,
+        };
+        update(&app, &state.base, &t);
+        if need_refine {
+            spawn_job(app, t.id.clone(), JobMode::RefineAndPostProcess);
+        } else if s.auto_summary || (s.auto_title && is_default_title(&t.title)) {
+            spawn_job(app, t.id.clone(), JobMode::PostProcessOnly);
+        }
+        return Ok(Some(t));
+    }
+
     let t = Transcript {
         id,
         title: final_title,
         created_at: chrono::Local::now().to_rfc3339(),
         source: "recording".into(),
         audio_path: path.to_string_lossy().to_string(),
-        duration: samples.len() as f64 / audio::TARGET_RATE as f64,
+        duration,
         status: "queued".into(),
         error: None,
         engine: String::new(),
@@ -286,7 +358,7 @@ fn stop_recording(
         speakers: vec![],
     };
     update(&app, &state.base, &t);
-    spawn_job(app, t.id.clone(), false);
+    spawn_job(app, t.id.clone(), JobMode::Full);
     Ok(Some(t))
 }
 
@@ -314,7 +386,7 @@ fn import_files(app: AppHandle, state: State<AppState>, paths: Vec<String>) -> R
             speakers: vec![],
         };
         update(&app, &state.base, &t);
-        spawn_job(app.clone(), t.id.clone(), false);
+        spawn_job(app.clone(), t.id.clone(), JobMode::Full);
         out.push(t);
     }
     Ok(out)
@@ -413,12 +485,12 @@ fn set_segment_speaker(app: AppHandle, state: State<AppState>, id: String, index
 
 #[tauri::command]
 fn retranscribe(app: AppHandle, id: String) {
-    spawn_job(app, id, false);
+    spawn_job(app, id, JobMode::Full);
 }
 
 #[tauri::command]
 fn resummarize(app: AppHandle, id: String) {
-    spawn_job(app, id, true);
+    spawn_job(app, id, JobMode::ForceSummarize);
 }
 
 #[tauri::command]
@@ -440,9 +512,29 @@ fn export_audio(src_path: String, dest_path: String) -> Res<()> {
 
 // ---------- 处理流水线 ----------
 
-fn spawn_job(app: AppHandle, id: String, summary_only: bool) {
+#[derive(Clone, Copy, PartialEq)]
+enum JobMode {
+    /// 完整离线转写 + 区分说话人 + 自动后处理（总结/命名）
+    Full,
+    /// 实时转写已有全文：后台补做说话人聚类并回填 + 自动后处理
+    RefineAndPostProcess,
+    /// 已有全文且无需说话人精修：仅按配置自动总结/命名
+    PostProcessOnly,
+    /// 用户手动点击「生成/重新生成总结」：无视 auto_summary 开关强制生成总结
+    ForceSummarize,
+}
+
+fn engine_label(s: &Settings) -> String {
+    if s.asr_engine == "api" {
+        format!("API · {}", s.asr_api_model)
+    } else {
+        format!("本地 · {}", s.local_model)
+    }
+}
+
+fn spawn_job(app: AppHandle, id: String, mode: JobMode) {
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = run_job(&app, &id, summary_only).await {
+        if let Err(e) = run_job(&app, &id, mode).await {
             let state = app.state::<AppState>();
             if let Ok(mut t) = store::load(&state.base, &id) {
                 t.status = "error".into();
@@ -539,107 +631,170 @@ fn build_pieces<'a>(
         .collect()
 }
 
-async fn run_job(app: &AppHandle, id: &str, summary_only: bool) -> anyhow::Result<()> {
+/// 仅对实时转写产出的段落做轻量声纹聚类与说话人标签回填，不重跑语音识别。
+fn refine_live_speakers(base: &PathBuf, s: &Settings, t: &mut Transcript) -> anyhow::Result<()> {
+    if !s.diarize || !models::is_downloaded(base, models::DIARIZE_ID) || t.segments.is_empty() {
+        return Ok(());
+    }
+    let seg_path = models::file_path(base, models::DIARIZE_SEGMENTATION);
+    let emb_path = models::file_path(base, models::DIARIZE_EMBEDDING);
+    let m = diarize::Models { segmentation: &seg_path, embedding: &emb_path };
+
+    if t.tracks.len() == 2 {
+        let raw_sys = audio::decode_to_16k_mono(std::path::Path::new(&t.tracks[1]))?;
+        let sys = audio::enhance_speech(&raw_sys);
+        let n_other = if s.num_speakers > 1 { s.num_speakers - 1 } else { -1 };
+        let clusters = diarize::cluster(&m, &sys, n_other)?;
+        let distinct: std::collections::BTreeSet<i32> = clusters.iter().map(|c| c.2).collect();
+        if distinct.len() > 1 {
+            let sub_turns: Vec<diarize::Turn> = clusters
+                .into_iter()
+                .map(|(st, en, k)| diarize::Turn {
+                    start: st,
+                    end: en,
+                    speaker: format!("other-{k}"),
+                    source: diarize::Source::System,
+                })
+                .collect();
+            t.speakers = diarize::assign_speakers(&mut t.segments, &sub_turns, Some("other"));
+        }
+    } else {
+        let raw = audio::decode_to_16k_mono(std::path::Path::new(&t.audio_path))?;
+        let mixed = audio::enhance_speech(&raw);
+        let turns = diarize::single(&mixed, &m, s.num_speakers)?;
+        let distinct: std::collections::BTreeSet<&str> = turns.iter().map(|x| x.speaker.as_str()).collect();
+        if distinct.len() >= 2 {
+            t.speakers = diarize::assign_speakers(&mut t.segments, &turns, None);
+        }
+    }
+    Ok(())
+}
+
+async fn run_job(app: &AppHandle, id: &str, mode: JobMode) -> anyhow::Result<()> {
     let state = app.state::<AppState>();
     let base = state.base.clone();
     let s = settings::load(&base);
 
-    if !summary_only {
-        let _guard = state.job_lock.lock().await;
-        let mut t = store::load(&base, id)?;
-        t.status = "transcribing".into();
-        t.error = None;
-        t.engine = if s.asr_engine == "api" {
-            format!("API · {}", s.asr_api_model)
-        } else {
-            format!("本地 · {}", s.local_model)
-        };
-        update(app, &base, &t);
+    match mode {
+        JobMode::Full => {
+            let _guard = state.job_lock.lock().await;
+            let mut t = store::load(&base, id)?;
+            t.status = "transcribing".into();
+            t.error = None;
+            t.engine = engine_label(&s);
+            update(app, &base, &t);
 
-        let path = PathBuf::from(&t.audio_path);
-        let samples = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<f32>> {
-            let raw = audio::decode_to_16k_mono(&path)?;
-            Ok(audio::enhance_speech(&raw))
-        })
-        .await??;
-        t.duration = samples.len() as f64 / audio::TARGET_RATE as f64;
+            let path = PathBuf::from(&t.audio_path);
+            let samples = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<f32>> {
+                let raw = audio::decode_to_16k_mono(&path)?;
+                Ok(audio::enhance_speech(&raw))
+            })
+            .await??;
+            t.duration = samples.len() as f64 / audio::TARGET_RATE as f64;
 
-        // 1) 区分说话人，得到每个人的发言时段
-        t.status = "diarizing".into();
-        update(app, &base, &t);
-        let samples = Arc::new(samples);
-        let (b2, s2, tracks, duration, mixed) = (base.clone(), s.clone(), t.tracks.clone(), t.duration, samples.clone());
-        let plan = tokio::task::spawn_blocking(move || plan_turns(&b2, &s2, &mixed, &tracks, duration)).await?;
-        let (turns, mic, sys, diar_err) = match plan {
-            Ok(Some(p)) => (p.turns, p.mic, p.sys, None),
-            Ok(None) => (vec![], vec![], vec![], None),
-            Err(e) => {
-                let fallback = diarize::plan_with(diarize::vad_turns(&samples), t.duration, 2.2, 0.25, 0.45);
-                (fallback, vec![], vec![], Some(format!("区分说话人失败，已按不区分处理：{e}")))
-            }
-        };
+            // 1) 区分说话人，得到每个人的发言时段
+            t.status = "diarizing".into();
+            update(app, &base, &t);
+            let samples = Arc::new(samples);
+            let (b2, s2, tracks, duration, mixed) = (base.clone(), s.clone(), t.tracks.clone(), t.duration, samples.clone());
+            let plan = tokio::task::spawn_blocking(move || plan_turns(&b2, &s2, &mixed, &tracks, duration)).await?;
+            let (turns, mic, sys, diar_err) = match plan {
+                Ok(Some(p)) => (p.turns, p.mic, p.sys, None),
+                Ok(None) => (vec![], vec![], vec![], None),
+                Err(e) => {
+                    let fallback = diarize::plan_with(diarize::vad_turns(&samples), t.duration, 2.2, 0.25, 0.45);
+                    (fallback, vec![], vec![], Some(format!("区分说话人失败，已按不区分处理：{e}")))
+                }
+            };
 
-        // 2) 按时段切出音频片段（我→麦克风轨，对方→系统声音轨），逐段转写
-        t.status = "transcribing".into();
-        update(app, &base, &t);
-        let progress: transcribe::Progress = {
-            let app = app.clone();
-            let id = id.to_string();
-            Arc::new(move |p: i32| {
-                let _ = app.emit("transcribe-progress", JobProgress { id: id.clone(), progress: p });
-            })
-        };
-        let mut segments = if s.asr_engine == "api" {
-            let pieces = build_pieces(&turns, &samples, &mic, &sys);
-            transcribe::api(&s, secrets::get(&base, "asr"), &pieces, progress).await?
-        } else if s.local_model == models::SENSE_VOICE_ID {
-            let cache = state.sense_voice.clone();
-            let model_path = models::file_path(&base, models::SENSE_VOICE_MODEL);
-            let tokens_path = models::file_path(&base, models::SENSE_VOICE_TOKENS);
-            let (s2, turns2, samples2) = (s.clone(), turns.clone(), samples.clone());
-            tokio::task::spawn_blocking(move || {
-                let pieces = build_pieces(&turns2, &samples2, &mic, &sys);
-                transcribe::sense_voice(&cache, model_path, tokens_path, &s2, &pieces, progress)
-            })
-            .await??
-        } else {
-            let cache = state.whisper.clone();
-            let model_path = models::model_path(&base, &s.local_model);
-            let (s2, turns2, samples2) = (s.clone(), turns.clone(), samples.clone());
-            tokio::task::spawn_blocking(move || {
-                let pieces = build_pieces(&turns2, &samples2, &mic, &sys);
-                transcribe::local(&cache, model_path, &s2.local_model, &s2, &pieces, progress)
-            })
-            .await??
-        };
-        t.speakers = if turns.is_empty() { vec![] } else { diarize::finalize(&mut segments) };
-        t.segments = segments;
-        t.error = diar_err;
-        t.status = "done".into();
-        update(app, &base, &t);
-        if t.segments.is_empty() {
-            return Ok(());
+            // 2) 按时段切出音频片段（我→麦克风轨，对方→系统声音轨），逐段转写
+            t.status = "transcribing".into();
+            update(app, &base, &t);
+            let progress: transcribe::Progress = {
+                let app = app.clone();
+                let id = id.to_string();
+                Arc::new(move |p: i32| {
+                    let _ = app.emit("transcribe-progress", JobProgress { id: id.clone(), progress: p });
+                })
+            };
+            let mut segments = if s.asr_engine == "api" {
+                let pieces = build_pieces(&turns, &samples, &mic, &sys);
+                transcribe::api(&s, secrets::get(&base, "asr"), &pieces, progress).await?
+            } else if s.local_model == models::SENSE_VOICE_ID {
+                let cache = state.sense_voice.clone();
+                let model_path = models::file_path(&base, models::SENSE_VOICE_MODEL);
+                let tokens_path = models::file_path(&base, models::SENSE_VOICE_TOKENS);
+                let (s2, turns2, samples2) = (s.clone(), turns.clone(), samples.clone());
+                tokio::task::spawn_blocking(move || {
+                    let pieces = build_pieces(&turns2, &samples2, &mic, &sys);
+                    transcribe::sense_voice(&cache, model_path, tokens_path, &s2, &pieces, progress)
+                })
+                .await??
+            } else {
+                let cache = state.whisper.clone();
+                let model_path = models::model_path(&base, &s.local_model);
+                let (s2, turns2, samples2) = (s.clone(), turns.clone(), samples.clone());
+                tokio::task::spawn_blocking(move || {
+                    let pieces = build_pieces(&turns2, &samples2, &mic, &sys);
+                    transcribe::local(&cache, model_path, &s2.local_model, &s2, &pieces, progress)
+                })
+                .await??
+            };
+            t.speakers = if turns.is_empty() { vec![] } else { diarize::finalize(&mut segments) };
+            t.segments = segments;
+            t.error = diar_err;
+            t.status = "done".into();
+            update(app, &base, &t);
         }
-        if !s.auto_summary {
-            // 关闭了自动总结但开启了自动命名（且用户未手动命名）时，后台尝试用 AI 起标题；没配模型失败时静默保持原名
-            if s.auto_title && is_default_title(&t.title) {
-                if let Ok(new_title) = llm::generate_title(&s, secrets::get(&base, "llm"), &t.segments, &t.speakers).await {
-                    if let Ok(mut cur) = store::load(&base, id) {
-                        if is_default_title(&cur.title) {
-                            cur.title = new_title;
-                            update(app, &base, &cur);
-                        }
-                    }
+        JobMode::RefineAndPostProcess => {
+            let _guard = state.job_lock.lock().await;
+            let mut t = store::load(&base, id)?;
+            t.status = "diarizing".into();
+            update(app, &base, &t);
+
+            let (b2, s2, mut t2) = (base.clone(), s.clone(), t.clone());
+            let refine_res = tokio::task::spawn_blocking(move || -> anyhow::Result<Transcript> {
+                refine_live_speakers(&b2, &s2, &mut t2)?;
+                Ok(t2)
+            })
+            .await?;
+
+            match refine_res {
+                Ok(refined) => {
+                    t.speakers = refined.speakers;
+                    t.segments = refined.segments;
+                    t.error = None;
+                }
+                Err(e) => {
+                    t.error = Some(format!("说话人区分失败，已保留实时转录结果：{e}"));
                 }
             }
-            return Ok(());
+            t.status = "done".into();
+            update(app, &base, &t);
         }
+        JobMode::PostProcessOnly | JobMode::ForceSummarize => {}
     }
 
     let mut t = store::load(&base, id)?;
     if t.segments.is_empty() {
         return Ok(());
     }
+    let force_summary = mode == JobMode::ForceSummarize;
+    if !force_summary && !s.auto_summary {
+        // 关闭了自动总结但开启了自动命名（且用户未手动命名）时，后台尝试用 AI 起标题；没配模型失败时静默保持原名
+        if s.auto_title && is_default_title(&t.title) {
+            if let Ok(new_title) = llm::generate_title(&s, secrets::get(&base, "llm"), &t.segments, &t.speakers).await {
+                if let Ok(mut cur) = store::load(&base, id) {
+                    if is_default_title(&cur.title) {
+                        cur.title = new_title;
+                        update(app, &base, &cur);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
     t.status = "summarizing".into();
     t.error = None;
     update(app, &base, &t);
@@ -705,12 +860,17 @@ pub fn run() {
                     let _ = store::save(&base, &t);
                 }
             }
+            let whisper = Arc::new(transcribe::WhisperCache::default());
+            let sense_voice = Arc::new(transcribe::SenseVoiceCache::default());
+            // 启动时后台异步预热已下载的本地语音模型，首次点击录音 0 秒冷启动
+            live::warmup_models(base.clone(), whisper.clone(), sense_voice.clone());
             app.manage(AppState {
                 base,
                 downloads: Default::default(),
                 recorder: Default::default(),
-                whisper: Default::default(),
-                sense_voice: Default::default(),
+                live: Default::default(),
+                whisper,
+                sense_voice,
                 job_lock: Default::default(),
             });
             Ok(())

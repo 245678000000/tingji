@@ -71,12 +71,21 @@ impl Clock {
     }
 }
 
+/// 只读访问正在采集的音轨缓冲（供按句准实时转写增量读取）。
+#[derive(Clone)]
+pub struct LiveTrack {
+    pub buf: Arc<Mutex<Vec<f32>>>,
+    pub rate: u32,
+}
+
 pub struct Recording {
     stop_tx: mpsc::Sender<()>,
     handle: JoinHandle<Captured>,
     pub clock: Arc<Clock>,
     pub source: Source,
     pub device: Option<String>,
+    pub mic_live: Option<LiveTrack>,
+    pub sys_live: Option<LiveTrack>,
 }
 
 #[derive(Default)]
@@ -222,7 +231,7 @@ fn open_system(clock: Arc<Clock>) -> anyhow::Result<Tap> {
 
 pub fn start(app: AppHandle, source: Source, mic_device: Option<String>) -> anyhow::Result<Recording> {
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
-    let (ready_tx, ready_rx) = mpsc::channel::<anyhow::Result<()>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<anyhow::Result<(Option<LiveTrack>, Option<LiveTrack>)>>();
     let clock = Arc::new(Clock::new());
     let clock_t = clock.clone();
 
@@ -235,9 +244,11 @@ pub fn start(app: AppHandle, source: Source, mic_device: Option<String>) -> anyh
             Ok((mic, system))
         };
         let (mic, system) = match setup() {
-            Ok(v) => {
-                let _ = ready_tx.send(Ok(()));
-                v
+            Ok((m, s)) => {
+                let m_live = m.as_ref().map(|t| LiveTrack { buf: t.buf.clone(), rate: t.rate });
+                let s_live = s.as_ref().map(|t| LiveTrack { buf: t.buf.clone(), rate: t.rate });
+                let _ = ready_tx.send(Ok((m_live, s_live)));
+                (m, s)
             }
             Err(e) => {
                 let _ = ready_tx.send(Err(e));
@@ -269,10 +280,10 @@ pub fn start(app: AppHandle, source: Source, mic_device: Option<String>) -> anyh
         }
     });
 
-    ready_rx
+    let (mic_live, sys_live) = ready_rx
         .recv()
         .map_err(|_| anyhow::anyhow!("录音线程意外退出"))??;
-    Ok(Recording { stop_tx, handle, clock, source, device: dev_saved })
+    Ok(Recording { stop_tx, handle, clock, source, device: dev_saved, mic_live, sys_live })
 }
 
 impl Recording {
