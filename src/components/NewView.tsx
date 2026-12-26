@@ -6,10 +6,14 @@ import {
   AlertTriangle,
   ArrowDown,
   Copy,
+  FolderKanban,
+  Lock,
   Mic,
   MonitorSpeaker,
   Pause,
   Play,
+  Plus,
+  Sparkles,
   Square,
   Trash2,
   Upload,
@@ -22,14 +26,20 @@ import {
   LivePartial,
   LiveSnapshot,
   ModelStatus,
+  Project,
   RecordSource,
   Segment,
   Settings,
+  Transcript,
 } from "../lib/api";
 import { Segmented } from "./ModelsView";
 import { toast } from "./Toast";
 
-export type RecState = "idle" | "recording" | "paused" | "stopping";
+export type RecState = "idle" | "starting" | "recording" | "paused" | "stopping";
+export interface StopRecordingResult {
+  ok: boolean;
+  transcript: Transcript | null;
+}
 type Level = { mic: number | null; system: number | null; seconds: number };
 
 const BARS = 48;
@@ -57,15 +67,17 @@ const SOURCE_HINT: Record<RecordSource, string> = {
   system: "只录电脑播放的声音，适合旁听网课、直播和视频",
 };
 
-/// 全局录音控制器（挂载在 App 顶层，保证切换页面或重载窗口时绝不丢失正在进行的录音与实时字幕状态）。
+/**
+ * 全局录音控制器（挂载在 App 顶层，仅维护低频状态与按整秒去重的计时器，
+ * 高频音频电平波形下沉至 NewView 内部组件独立监听，彻底避免整树每秒 10 次重渲染）。
+ */
 export function useRecorder(setView: (v: View) => void) {
   const [rec, setRec] = useState<RecState>("idle");
   const [seconds, setSeconds] = useState(0);
-  const [micLv, setMicLv] = useState<number[]>(silent);
-  const [sysLv, setSysLv] = useState<number[]>(silent);
   const [source, setSource] = useState<RecordSource>(loadSource);
   const [liveMode, setLiveMode] = useState<boolean>(loadLiveMode);
   const [device, setDevice] = useState<string>("");
+  const [projectId, setProjectId] = useState<string>("");
   const [customTitle, setCustomTitle] = useState<string>("");
   const [liveSegments, setLiveSegments] = useState<Segment[]>([]);
   const [livePartials, setLivePartials] = useState<LivePartial[]>([]);
@@ -75,39 +87,59 @@ export function useRecorder(setView: (v: View) => void) {
   recRef.current = rec;
   const titleRef = useRef(customTitle);
   titleRef.current = customTitle;
+  const projectRef = useRef(projectId);
+  projectRef.current = projectId;
 
-  const syncBackend = useCallback(async () => {
+  const syncBackend = useCallback(async (force = false) => {
     try {
       const st = await api.recordingStatus();
       if (st) {
         setSource(st.source);
         setDevice(st.device ?? "");
-        setSeconds(st.seconds);
+        setProjectId(st.project_id ?? "");
+        setSeconds(Math.max(0, Math.floor(st.seconds)));
         setLiveMode(st.live);
         if (st.live_snapshot) {
           setLiveSegments(st.live_snapshot.segments);
           setLivePartials(st.live_snapshot.partials);
           setLiveError(st.live_snapshot.error);
         }
-        setRec((cur) => (cur === "stopping" ? cur : st.paused ? "paused" : "recording"));
+        const nextState: RecState = st.paused ? "paused" : "recording";
+        // 强制同步时无条件覆盖 starting/stopping 中间态，防止异常后卡死
+        if (force || (recRef.current !== "stopping" && recRef.current !== "starting")) {
+          recRef.current = nextState;
+          setRec(nextState);
+        }
       } else {
-        setRec((cur) => (cur === "stopping" ? cur : "idle"));
+        if (force || (recRef.current !== "stopping" && recRef.current !== "starting")) {
+          recRef.current = "idle";
+          setRec("idle");
+          if (force) {
+            setSeconds(0);
+            setLiveSegments([]);
+            setLivePartials([]);
+            setLiveError(null);
+          }
+        }
       }
-    } catch {}
+    } catch {
+      // 强制同步若连状态查询都失败，兜底解除 starting/stopping 以恢复按钮可操作
+      if (force) {
+        recRef.current = "idle";
+        setRec("idle");
+      }
+    }
   }, []);
 
   useEffect(() => {
-    syncBackend();
+    void syncBackend();
     const unLevel = listen<Level>("record-level", ({ payload }) => {
-      setSeconds(payload.seconds);
-      // 若前端状态意外处于 idle 但收到了后端实时录音电平，自动恢复为 recording 状态
+      // 仅按整秒变化更新计时器，避免高频电平推送引发顶层重渲染
+      const wholeSec = Math.max(0, Math.floor(payload.seconds));
+      setSeconds((prev) => (prev === wholeSec ? prev : wholeSec));
       if (recRef.current === "idle") {
-        syncBackend();
+        void syncBackend();
       }
-      const shape = (x: number | null) =>
-        x == null || recRef.current === "paused" ? 0 : Math.min(1, Math.pow(x, 0.42) * 1.6);
-      setMicLv((l) => [...l.slice(1), shape(payload.mic)]);
-      setSysLv((l) => [...l.slice(1), shape(payload.system)]);
     });
     const unLive = listen<LiveSnapshot>("live-transcript", ({ payload }) => {
       setLiveSegments(payload.segments);
@@ -134,60 +166,85 @@ export function useRecorder(setView: (v: View) => void) {
     } catch {}
   }, []);
 
+  const getRecState = useCallback(() => recRef.current, []);
+
   const start = useCallback(async () => {
+    if (recRef.current !== "idle") return;
+    // 立刻同步置为 starting，阻断启动窗口期内重复启动或切换归属项目
+    recRef.current = "starting";
+    setRec("starting");
     try {
       setLiveSegments([]);
       setLivePartials([]);
       setLiveError(null);
-      await api.startRecording(source, device || null, liveMode);
+      await api.startRecording(source, device || null, liveMode, projectRef.current || null);
       setSeconds(0);
-      setMicLv(silent());
-      setSysLv(silent());
+      recRef.current = "recording";
       setRec("recording");
     } catch (e) {
-      // 如果后端已经在录音，立即同步真实状态以展示停止/暂停按钮
-      await syncBackend();
+      // 启动失败后强制按后端状态恢复（无活跃录音则回到 idle）
+      await syncBackend(true);
       toast(String(e), "error");
     }
   }, [source, device, liveMode, syncBackend]);
 
   const stop = useCallback(
-    async (discard: boolean) => {
+    async (discard: boolean): Promise<StopRecordingResult> => {
+      if (recRef.current === "idle" || recRef.current === "starting" || recRef.current === "stopping") {
+        return { ok: false, transcript: null };
+      }
+      recRef.current = "stopping";
       setRec("stopping");
       try {
-        const t = await api.stopRecording(discard, titleRef.current.trim() || undefined);
+        const t = await api.stopRecording(
+          discard,
+          titleRef.current.trim() || undefined,
+          projectRef.current || null,
+        );
+        recRef.current = "idle";
         setRec("idle");
         setSeconds(0);
-        setMicLv(silent());
-        setSysLv(silent());
         setCustomTitle("");
         setLiveSegments([]);
         setLivePartials([]);
         setLiveError(null);
         if (t) setView({ kind: "transcript", id: t.id });
+        return { ok: true, transcript: t };
       } catch (e) {
-        await syncBackend();
+        // 停录失败时必须强制解除 stopping 并同步后端真实状态，避免界面永久卡死
+        await syncBackend(true);
         toast(String(e), "error");
+        return { ok: false, transcript: null };
       }
     },
     [setView, syncBackend],
   );
 
   const togglePause = useCallback(async () => {
+    if (recRef.current !== "recording" && recRef.current !== "paused") return;
     const next = recRef.current === "recording";
-    await api.pauseRecording(next);
-    setRec(next ? "paused" : "recording");
-  }, []);
+    try {
+      await api.pauseRecording(next);
+      const nextState: RecState = next ? "paused" : "recording";
+      recRef.current = nextState;
+      setRec(nextState);
+    } catch (e) {
+      await syncBackend(true);
+      toast(String(e), "error");
+    }
+  }, [syncBackend]);
 
   return {
     rec,
+    getRecState,
+    syncBackend,
     seconds,
-    micLv,
-    sysLv,
     source,
     liveMode,
     device,
     setDevice,
+    projectId,
+    setProjectId,
     customTitle,
     setCustomTitle,
     liveSegments,
@@ -203,26 +260,85 @@ export function useRecorder(setView: (v: View) => void) {
 
 export type RecorderController = ReturnType<typeof useRecorder>;
 
+/** 独立监听高频音频电平的波形组件，将每秒约 10 次重渲染完全隔离在波形区域内。 */
+function RecorderWaveform({
+  rec,
+  showMic,
+  showSys,
+  seconds,
+  onLowMicChange,
+}: {
+  rec: RecState;
+  showMic: boolean;
+  showSys: boolean;
+  seconds: number;
+  onLowMicChange: (low: boolean) => void;
+}) {
+  const [micLv, setMicLv] = useState<number[]>(silent);
+  const [sysLv, setSysLv] = useState<number[]>(silent);
+  const recRef = useRef(rec);
+  recRef.current = rec;
+  const active = rec !== "idle";
+
+  useEffect(() => {
+    if (rec === "idle") {
+      setMicLv(silent());
+      setSysLv(silent());
+    }
+  }, [rec]);
+
+  useEffect(() => {
+    const unLevel = listen<Level>("record-level", ({ payload }) => {
+      const shape = (x: number | null) =>
+        x == null || recRef.current === "paused" ? 0 : Math.min(1, Math.pow(x, 0.42) * 1.6);
+      setMicLv((l) => [...l.slice(1), shape(payload.mic)]);
+      setSysLv((l) => [...l.slice(1), shape(payload.system)]);
+    });
+    return () => {
+      unLevel.then((f) => f());
+    };
+  }, []);
+
+  const recentMicPeak = Math.max(...micLv.slice(-30));
+  const lowMicWarning = rec === "recording" && showMic && seconds >= 4 && recentMicPeak < 0.28;
+
+  useEffect(() => {
+    onLowMicChange(lowMicWarning);
+  }, [lowMicWarning, onLowMicChange]);
+
+  return (
+    <div className="relative my-5 flex h-20 flex-col justify-center">
+      {showMic && <Wave values={micLv} active={active} up={showSys} color="bg-accent" />}
+      {showMic && showSys && <div className="h-px bg-line" />}
+      {showSys && <Wave values={sysLv} active={active} down={showMic} color="bg-sky-500" />}
+    </div>
+  );
+}
+
 export default function NewView({
   settings,
   updateSettings,
   setView,
   recorder,
+  projects,
+  onOpenCreateProject,
 }: {
   settings: Settings;
   updateSettings: (p: Partial<Settings>) => void;
   setView: (v: View) => void;
   recorder: RecorderController;
+  projects: Project[];
+  onOpenCreateProject: (afterCreate?: (p: Project) => void, submitLabel?: string) => void;
 }) {
   const {
     rec,
     seconds,
-    micLv,
-    sysLv,
     source,
     liveMode,
     device,
     setDevice,
+    projectId,
+    setProjectId,
     customTitle,
     setCustomTitle,
     liveSegments,
@@ -236,11 +352,15 @@ export default function NewView({
   } = recorder;
   const [devices, setDevices] = useState<string[]>([]);
   const [models, setModels] = useState<ModelStatus[]>([]);
+  const [lowMicWarning, setLowMicWarning] = useState(false);
 
   useEffect(() => {
-    api.listInputDevices().then(setDevices);
-    api.listModels().then(setModels);
+    api.listInputDevices().then(setDevices).catch(() => {});
+    api.listModels().then(setModels).catch(() => {});
   }, []);
+
+  const activeProjects = projects.filter((p) => !p.archived);
+  const selectedProject = projects.find((p) => p.id === projectId);
 
   const localModel = models.find((m) => m.id === settings.local_model);
   const svDownloaded = models.some((m) => m.id === "sense-voice-small" && m.downloaded);
@@ -252,25 +372,32 @@ export default function NewView({
   const isSenseVoice = settings.asr_engine === "local" && settings.local_model === "sense-voice-small";
 
   const pick = async () => {
-    const sel = await open({ multiple: true, filters: [{ name: "音频 / 视频", extensions: AUDIO_EXTENSIONS }] });
-    if (!sel) return;
-    const paths = Array.isArray(sel) ? sel : [sel];
-    const created = await api.importFiles(paths);
-    if (created.length === 1) setView({ kind: "transcript", id: created[0].id });
-    else toast(`已加入 ${created.length} 个文件`);
+    try {
+      const sel = await open({ multiple: true, filters: [{ name: "音频 / 视频", extensions: AUDIO_EXTENSIONS }] });
+      if (!sel) return;
+      const paths = Array.isArray(sel) ? sel : [sel];
+      const created = await api.importFiles(paths, projectId || null);
+      if (created.length === 1) setView({ kind: "transcript", id: created[0].id });
+      else
+        toast(
+          selectedProject
+            ? `已加入「${selectedProject.name}」的 ${created.length} 个文件`
+            : `已加入 ${created.length} 个文件`,
+        );
+    } catch (e) {
+      toast(String(e), "error");
+    }
   };
 
   const active = rec !== "idle";
   const showMic = source !== "system";
   const showSys = source !== "mic";
-  const recentMicPeak = Math.max(...micLv.slice(-30));
-  const lowMicWarning = rec === "recording" && showMic && seconds >= 4 && recentMicPeak < 0.28;
 
   return (
     <div className="flex flex-1 flex-col items-center overflow-y-auto px-8 pb-10 pt-16">
       <div className="w-full max-w-xl">
         <h1 className="text-[22px] font-semibold">新的记录</h1>
-        <p className="mt-1 text-[13px] text-muted">录下会议或语音，或拖入音频、视频文件。所有内容只保存在这台电脑上。</p>
+        <p className="mt-1 text-[13px] text-muted">录下会议或语音，或拖入音频、视频文件。归属到项目后将自动继承词表并沉淀待办与决策。</p>
 
         {!engineReady && (
           <button
@@ -284,12 +411,90 @@ export default function NewView({
           </button>
         )}
 
+        {/* 归属项目选择器 */}
+        <div className="mt-5 rounded-2xl border border-line bg-panel px-4 py-3 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="flex items-center gap-1.5 text-[12.5px] font-medium text-muted">
+              <FolderKanban size={14} className="text-accent" />
+              归属项目
+            </span>
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              {selectedProject && (
+                <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: selectedProject.color }} />
+              )}
+              <select
+                value={projectId}
+                disabled={active}
+                onChange={(e) => setProjectId(e.target.value)}
+                title={active ? "录音中已锁定归属，停录后可随时调整" : "选择归属项目"}
+                className="min-w-0 flex-1 rounded-lg border border-line bg-bg/70 px-2.5 py-1 text-[13px] outline-none transition-colors hover:border-accent/50 focus:border-accent disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <option value="">未归类（仅单次录音）</option>
+                {/* 录音期间若当前归属项目被归档，仍保留其显示选项避免下拉框回退为空白 */}
+                {selectedProject?.archived && (
+                  <option value={selectedProject.id}>{selectedProject.name}（已归档）</option>
+                )}
+                {activeProjects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={active}
+                onClick={() =>
+                  onOpenCreateProject((p) => {
+                    if (recorder.getRecState() === "idle") setProjectId(p.id);
+                  }, "创建并关联")
+                }
+                title={active ? "录音中已锁定归属，停录后可随时调整" : "新建项目并关联"}
+                className="flex shrink-0 items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-[12px] text-muted hover:bg-hover hover:text-text disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Plus size={12.5} /> 新建项目
+              </button>
+            </div>
+          </div>
+          {active && (
+            <div className="mt-2 flex items-center gap-1.5 text-[11.5px] text-faint">
+              <Lock size={11.5} className="shrink-0" />
+              <span>录音中已锁定归属，停录后可随时调整</span>
+            </div>
+          )}
+          {selectedProject && (
+            <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-muted">
+              <Sparkles size={12} className="shrink-0 text-accent" />
+              <span>
+                工作流已联动：
+                {selectedProject.glossary.length > 0 ? `继承 ${selectedProject.glossary.length} 个术语` : "通用词表"}
+                {selectedProject.members.length > 0 ? ` · ${selectedProject.members.length} 位常驻成员` : ""}
+                {selectedProject.workflow.auto_extract ? " · 纪要后自动沉淀待办与决策" : " · 手动沉淀台账"}
+              </span>
+              <button
+                type="button"
+                onClick={() => setView({ kind: "project", id: selectedProject.id })}
+                className="ml-auto text-accent hover:underline"
+              >
+                进入项目工作台 →
+              </button>
+            </div>
+          )}
+        </div>
+
         {/* 录音卡片 */}
-        <div className="mt-6 rounded-2xl border border-line bg-panel p-6 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
+        <div className="mt-4 rounded-2xl border border-line bg-panel p-6 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 text-[13px] font-medium">
               <span className={`h-2 w-2 rounded-full ${rec === "recording" ? "bg-red-500" : active ? "bg-amber-500" : "bg-faint"}`} />
-              {rec === "recording" ? "正在录音" : rec === "paused" ? "已暂停" : rec === "stopping" ? "正在保存…" : "录音"}
+              {rec === "recording"
+                ? "正在录音"
+                : rec === "starting"
+                  ? "正在启动…"
+                  : rec === "paused"
+                    ? "已暂停"
+                    : rec === "stopping"
+                      ? "正在保存…"
+                      : "录音"}
             </div>
             <div className={active ? "pointer-events-none opacity-50" : ""}>
               <Segmented
@@ -345,15 +550,13 @@ export default function NewView({
             className="mt-3.5 w-full rounded-lg border border-line bg-bg/60 px-3 py-1.5 text-[13px] outline-none transition-colors placeholder:text-faint focus:border-accent"
           />
 
-          <div className="relative my-5 flex h-20 flex-col justify-center">
-            {showMic && (
-              <Wave values={micLv} active={active} up={showSys} color="bg-accent" />
-            )}
-            {showMic && showSys && <div className="h-px bg-line" />}
-            {showSys && (
-              <Wave values={sysLv} active={active} down={showMic} color="bg-sky-500" />
-            )}
-          </div>
+          <RecorderWaveform
+            rec={rec}
+            showMic={showMic}
+            showSys={showSys}
+            seconds={seconds}
+            onLowMicChange={setLowMicWarning}
+          />
 
           <div className="mb-1 flex items-center justify-center gap-4 text-[11.5px] text-faint">
             {showMic && (
@@ -386,7 +589,7 @@ export default function NewView({
           </div>
 
           {lowMicWarning && (
-            <p className="mt-2 text-center text-[11.5px] text-amber-600">
+            <p className="mt-2 text-center text-[11.5px] text-amber-600 dark:text-amber-400">
               麦克风声音较轻（转写时会自动增强，也可检查麦克风设备或调高系统输入音量）
             </p>
           )}
@@ -395,25 +598,25 @@ export default function NewView({
             {!active ? (
               <button onClick={start} aria-label="开始录音" className="group relative flex h-16 w-16 items-center justify-center">
                 <span className="absolute inset-0 rounded-full bg-accent/20 transition-transform group-hover:scale-110" />
-                <span className="relative flex h-12 w-12 items-center justify-center rounded-full bg-accent text-white shadow-md">
+                <span className="relative flex h-12 w-12 items-center justify-center rounded-full bg-accent text-accent-fg shadow-md">
                   <Mic size={22} />
                 </span>
               </button>
             ) : (
               <>
                 <button
-                  onClick={() => stop(true)}
-                  disabled={rec === "stopping"}
+                  onClick={() => void stop(true)}
+                  disabled={rec === "stopping" || rec === "starting"}
                   title="放弃这段录音"
                   aria-label="放弃这段录音"
-                  className="flex h-11 w-11 items-center justify-center rounded-full text-muted hover:bg-hover hover:text-danger"
+                  className="flex h-11 w-11 items-center justify-center rounded-full text-muted hover:bg-hover hover:text-danger disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <Trash2 size={18} />
                 </button>
                 <button
-                  onClick={() => stop(false)}
-                  disabled={rec === "stopping"}
-                  className="relative flex h-16 w-16 items-center justify-center"
+                  onClick={() => void stop(false)}
+                  disabled={rec === "stopping" || rec === "starting"}
+                  className="relative flex h-16 w-16 items-center justify-center disabled:cursor-not-allowed disabled:opacity-55"
                   title="结束并转写"
                   aria-label="结束并转写"
                 >
@@ -423,11 +626,11 @@ export default function NewView({
                   </span>
                 </button>
                 <button
-                  onClick={togglePause}
-                  disabled={rec === "stopping"}
+                  onClick={() => void togglePause()}
+                  disabled={rec === "stopping" || rec === "starting"}
                   title={rec === "paused" ? "继续" : "暂停"}
                   aria-label={rec === "paused" ? "继续" : "暂停"}
-                  className="flex h-11 w-11 items-center justify-center rounded-full text-muted hover:bg-hover hover:text-text"
+                  className="flex h-11 w-11 items-center justify-center rounded-full text-muted hover:bg-hover hover:text-text disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {rec === "paused" ? <Play size={18} /> : <Pause size={18} />}
                 </button>
@@ -435,7 +638,15 @@ export default function NewView({
             )}
           </div>
           <p className="mt-4 text-center text-[12px] text-faint">
-            {active ? (liveMode ? "点红色按钮结束，立刻出稿" : "点红色按钮结束，会自动转写") : "点击开始录音"}
+            {rec === "starting"
+              ? "正在初始化音频设备…"
+              : rec === "stopping"
+                ? "正在保存录音并准备转写…"
+                : active
+                  ? liveMode
+                    ? "点红色按钮结束，立刻出稿"
+                    : "点红色按钮结束，会自动转写"
+                  : "点击开始录音"}
           </p>
         </div>
 
@@ -455,7 +666,9 @@ export default function NewView({
           className="mt-4 flex w-full flex-col items-center gap-2 rounded-2xl border border-dashed border-line px-6 py-8 text-muted transition-colors hover:border-accent hover:bg-accent-soft/40 hover:text-accent"
         >
           <Upload size={22} />
-          <span className="text-[13px] font-medium">拖入文件，或点击选择</span>
+          <span className="text-[13px] font-medium">
+            {selectedProject ? `拖入文件，或点击导入到「${selectedProject.name}」` : "拖入文件，或点击选择"}
+          </span>
           <span className="text-[12px] text-faint">MP3 · WAV · M4A · FLAC · MP4 · MOV 等，可多选</span>
         </button>
 
@@ -477,7 +690,7 @@ function LiveSpeakerBadge({ speaker }: { speaker?: string | null }) {
   return (
     <span
       className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium ${
-        isMe ? "bg-accent-soft text-accent" : "bg-sky-500/12 text-sky-600"
+        isMe ? "bg-accent-soft text-accent" : "bg-sky-500/12 text-sky-600 dark:bg-sky-500/20 dark:text-sky-400"
       }`}
     >
       {isMe ? "我" : "对方"}
@@ -530,8 +743,12 @@ function LiveTranscriptPanel({
       lines.push(`[${fmtClock(p.start)}] ${who}${p.text}`);
     }
     if (!lines.length) return;
-    await navigator.clipboard.writeText(lines.join("\n"));
-    toast("已复制当前实时文本");
+    try {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      toast("已复制当前实时文本");
+    } catch (e) {
+      toast(String(e), "error");
+    }
   };
 
   const empty = segments.length === 0 && partials.length === 0;
@@ -568,7 +785,11 @@ function LiveTranscriptPanel({
       <div ref={scrollRef} onScroll={onScroll} className="h-60 overflow-y-auto px-4 py-3">
         {empty ? (
           <p className="flex h-full items-center justify-center text-[12.5px] text-faint">
-            {rec === "paused" ? "录音已暂停" : "正在聆听，说完一句后文字会实时显示在这里…"}
+            {rec === "starting"
+              ? "正在启动音频设备与实时转写…"
+              : rec === "paused"
+                ? "录音已暂停"
+                : "正在聆听，说完一句后文字会实时显示在这里…"}
           </p>
         ) : (
           <div className="space-y-2">
@@ -623,7 +844,6 @@ function Wave({
   up?: boolean;
   down?: boolean;
 }) {
-  // up：只向上长（上下两路时的上半），down：只向下长；都不设则上下对称。
   const h = up || down ? 38 : 76;
   return (
     <div className={`flex justify-center gap-[3px] ${up ? "items-end" : down ? "items-start" : "items-center"}`} style={{ height: h }}>

@@ -11,6 +11,7 @@
 
 use crate::audio::{self, Highpass95, StreamResampler, TARGET_RATE};
 use crate::models;
+use crate::project;
 use crate::recorder::{Clock, LiveTrack};
 use crate::secrets;
 use crate::settings::{self, Settings};
@@ -57,11 +58,20 @@ pub struct LiveSnapshot {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct LiveFinishResult {
+    pub segments: Vec<Segment>,
+    pub timed_out: bool,
+    pub had_error: bool,
+}
+
 #[derive(Default)]
 pub struct LiveShared {
     pub segments: Vec<Segment>,
     pub partials: Vec<LivePartial>,
     pub error: Option<String>,
+    /// 只要会话期间任一定稿转写分片失败，即永久标记为 true，避免停录后把残缺实时稿误标为完整转写
+    pub had_error: bool,
 }
 
 pub struct LiveSession {
@@ -81,30 +91,66 @@ impl LiveSession {
         }
     }
 
-    /// 停止实时转写：若 discard=false，会先 flush 尚未停顿完的最后一句并等待在途并发转写完成。
-    pub async fn finish(mut self, discard: bool) -> Vec<Segment> {
+    /// 停止实时转写：若 discard=false，会先 flush 尚未停顿完的最后一句并等待在途并发转写完成；
+    /// 超时则显式中止任务并标记 `timed_out = true`，由调用方回退离线完整转写，绝不把残缺实时稿标为完成。
+    pub async fn finish(mut self, discard: bool) -> LiveFinishResult {
         if discard {
             self.discard_flag.store(true, Ordering::SeqCst);
         }
         self.stop_flag.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(12), handle).await;
+        let mut timed_out = false;
+        let mut task_failed = false;
+        if let Some(mut handle) = self.task.take() {
+            tokio::select! {
+                res = &mut handle => {
+                    // P1-R1：主任务 panic 或非预期取消必须计入 had_error，绝不将残缺实时稿标成 done
+                    if res.is_err() {
+                        task_failed = true;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(12)) => {
+                    timed_out = true;
+                    self.discard_flag.store(true, Ordering::SeqCst);
+                    handle.abort();
+                }
+            }
         }
         if discard {
-            return vec![];
+            return LiveFinishResult {
+                segments: vec![],
+                timed_out,
+                had_error: false,
+            };
         }
-        let mut segs = self.shared.lock().unwrap().segments.clone();
+        let g = self.shared.lock().unwrap();
+        let mut segs = g.segments.clone();
+        let had_error = g.had_error || g.error.is_some() || task_failed;
+        drop(g);
         segs.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
-        segs
+        LiveFinishResult {
+            segments: segs,
+            timed_out,
+            had_error,
+        }
     }
 }
 
-/// 异步预热加载本地模型到内存缓存，消除第一句话 1～2 秒的磁盘加载卡顿。
+/// 判定实时转写结果是否足够完整以跳过离线转写（必须非空、未超时且全程无分片错误）。
+pub fn is_live_result_complete(res: &LiveFinishResult) -> bool {
+    !res.segments.is_empty() && !res.timed_out && !res.had_error
+}
+
+/// 异步预热加载本地模型到内存缓存（仅在对应模型缓存为空时执行，避免重复推理争抢 CPU/Metal）。
 pub fn warmup_models(
     base: PathBuf,
     whisper: Arc<WhisperCache>,
     sense_voice: Arc<SenseVoiceCache>,
 ) {
+    let need_sv = sense_voice.0.lock().unwrap().is_none();
+    let need_whisper = whisper.0.lock().unwrap().is_none();
+    if !need_sv && !need_whisper {
+        return;
+    }
     std::thread::spawn(move || {
         let s = settings::load(&base);
         let sv_model = models::file_path(&base, models::SENSE_VOICE_MODEL);
@@ -113,10 +159,14 @@ pub fn warmup_models(
         let pieces = [Piece { offset: 0.0, samples: &dummy, speaker: None }];
         let noop: transcribe::Progress = Arc::new(|_| {});
 
-        if sv_model.exists() && sv_tokens.exists() {
+        if need_sv && sense_voice.0.lock().unwrap().is_none() && sv_model.exists() && sv_tokens.exists() {
             let _ = transcribe::sense_voice(&sense_voice, sv_model, sv_tokens, &s, &pieces, noop.clone());
         }
-        if s.asr_engine == "local" && s.local_model != models::SENSE_VOICE_ID {
+        if need_whisper
+            && whisper.0.lock().unwrap().is_none()
+            && s.asr_engine == "local"
+            && s.local_model != models::SENSE_VOICE_ID
+        {
             let wm = models::model_path(&base, &s.local_model);
             if wm.exists() {
                 let _ = transcribe::local(&whisper, wm, &s.local_model, &s, &pieces, noop);
@@ -439,16 +489,19 @@ async fn transcribe_partial_fast(
 }
 
 fn emit_snapshot(app: &AppHandle, shared: &Arc<Mutex<LiveShared>>) {
-    let g = shared.lock().unwrap();
-    let snap = LiveSnapshot {
-        segments: g.segments.clone(),
-        partials: g.partials.clone(),
-        error: g.error.clone(),
+    // 严格先释放锁再向前端广播事件，避免持锁回调造成阻塞或死锁
+    let snap = {
+        let g = shared.lock().unwrap();
+        LiveSnapshot {
+            segments: g.segments.clone(),
+            partials: g.partials.clone(),
+            error: g.error.clone(),
+        }
     };
     let _ = app.emit("live-transcript", snap);
 }
 
-/// 启动低延迟准实时转写后台会话。
+/// 启动低延迟准实时转写后台会话（可选传入归属项目 ID 以继承项目术语词表）。
 pub fn start_session(
     app: AppHandle,
     base: PathBuf,
@@ -457,6 +510,7 @@ pub fn start_session(
     clock: Arc<Clock>,
     mic_live: Option<LiveTrack>,
     sys_live: Option<LiveTrack>,
+    project_id: Option<String>,
 ) -> LiveSession {
     // 立即预热模型，保证开口首句零加载等待
     warmup_models(base.clone(), whisper.clone(), sense_voice.clone());
@@ -470,7 +524,11 @@ pub fn start_session(
     let shared_c = shared.clone();
 
     let task = tauri::async_runtime::spawn(async move {
-        let s = settings::load(&base);
+        let base_s = settings::load(&base);
+        let proj = project_id
+            .as_deref()
+            .and_then(|pid| project::load(&base, pid).ok());
+        let s = project::effective_asr_settings(&base_s, proj.as_ref());
         // 只要本机下载了 SenseVoice Small，任何引擎配置下都能享受 0.3s 级本地流式草稿预览！
         let has_local_sv = models::is_downloaded(&base, models::SENSE_VOICE_ID);
         let is_dual = mic_live.is_some() && sys_live.is_some();
@@ -479,21 +537,28 @@ pub fn start_session(
         let mut mic_det = mic_live.map(|t| TrackDetector::new(t, is_dual.then(|| "me".into()), false));
         let mut was_paused = false;
 
-        // 定稿转写并发池（API 模式允许 4 路并发不阻塞采集，本地模式串行保护 CPU/GPU）
+        // 定稿与草稿任务统一纳入 JoinSet，主任务取消或超时 abort 时自动连带取消全部子任务
         let max_inflight = if s.asr_engine == "api" { 4 } else { 1 };
         let final_sem = Arc::new(Semaphore::new(max_inflight));
         let mut final_tasks: JoinSet<()> = JoinSet::new();
+        let mut partial_tasks: JoinSet<()> = JoinSet::new();
         let partial_busy = Arc::new(AtomicBool::new(false));
 
         emit_snapshot(&app, &shared_c);
 
         loop {
-            // 回收已完成的异步定稿任务
-            while final_tasks.try_join_next().is_some() {}
+            // 回收已完成的异步定稿与草稿任务；任何定稿分片 panic/异常退出均必须计入 had_error（P1-R1）
+            while let Some(res) = final_tasks.try_join_next() {
+                if res.is_err() {
+                    shared_c.lock().unwrap().had_error = true;
+                }
+            }
+            while partial_tasks.try_join_next().is_some() {}
 
             let stopping = stop_c.load(Ordering::SeqCst);
             if discard_c.load(Ordering::SeqCst) {
                 final_tasks.abort_all();
+                partial_tasks.abort_all();
                 break;
             }
             let paused_now = clock.is_paused();
@@ -575,13 +640,17 @@ pub fn start_session(
                         Err(e) => {
                             let mut g = shared_f.lock().unwrap();
                             g.error = Some(e.to_string());
+                            g.had_error = true;
                         }
+                    }
+                    if discard_f.load(Ordering::SeqCst) {
+                        return;
                     }
                     emit_snapshot(&app_f, &shared_f);
                 });
             }
 
-            // 派发轻量无阻塞本地流式草稿任务（若上一次草稿还没跑完则自动跳过本帧，绝不堆积）
+            // 派发轻量无阻塞本地流式草稿任务（纳入 partial_tasks 统一取消，不堆积、不泄漏）
             if can_partial && !partial_reqs.is_empty() {
                 partial_busy.store(true, Ordering::Relaxed);
                 let busy_flag = partial_busy.clone();
@@ -594,14 +663,14 @@ pub fn start_session(
                 let discard_p = discard_c.clone();
                 let clock_p = clock.clone();
 
-                tauri::async_runtime::spawn(async move {
+                partial_tasks.spawn(async move {
                     for chunk in partial_reqs {
                         if stop_p.load(Ordering::SeqCst) || discard_p.load(Ordering::SeqCst) || clock_p.is_paused() {
                             break;
                         }
                         let spk = chunk.speaker.clone();
                         if let Some(partial) = transcribe_partial_fast(&base_p, &s_p, &sv_p, chunk).await {
-                            if stop_p.load(Ordering::SeqCst) || clock_p.is_paused() {
+                            if stop_p.load(Ordering::SeqCst) || discard_p.load(Ordering::SeqCst) || clock_p.is_paused() {
                                 break;
                             }
                             let mut g = shared_p.lock().unwrap();
@@ -623,12 +692,19 @@ pub fn start_session(
             }
 
             if stopping {
-                // 等待所有在途定稿转写收尾完毕
-                while final_tasks.join_next().await.is_some() {}
+                // 停止时立即取消在途草稿任务，并等待所有在途定稿转写收尾完毕（检测 JoinError 防止静默丢段）
+                partial_tasks.abort_all();
+                while let Some(res) = final_tasks.join_next().await {
+                    if res.is_err() {
+                        shared_c.lock().unwrap().had_error = true;
+                    }
+                }
                 let mut g = shared_c.lock().unwrap();
                 g.partials.clear();
                 drop(g);
-                emit_snapshot(&app, &shared_c);
+                if !discard_c.load(Ordering::SeqCst) {
+                    emit_snapshot(&app, &shared_c);
+                }
                 break;
             }
 
@@ -710,5 +786,54 @@ mod tests {
         assert!(u.offset_secs <= 1.15, "lead padding should preserve utterance start, got {}", u.offset_secs);
         let dur = u.samples.len() as f64 / SR as f64;
         assert!(dur >= 1.8 && dur <= 3.0, "utterance duration should match ~2s speech, got {dur:.2}s");
+    }
+
+    #[test]
+    fn live_finish_result_completeness_rejects_timeout_and_errors() {
+        let seg = Segment::new(0.0, 2.0, "测试句子".into());
+        assert!(is_live_result_complete(&LiveFinishResult {
+            segments: vec![seg.clone()],
+            timed_out: false,
+            had_error: false,
+        }));
+        assert!(!is_live_result_complete(&LiveFinishResult {
+            segments: vec![seg.clone()],
+            timed_out: true,
+            had_error: false,
+        }));
+        assert!(!is_live_result_complete(&LiveFinishResult {
+            segments: vec![seg],
+            timed_out: false,
+            had_error: true,
+        }));
+        assert!(!is_live_result_complete(&LiveFinishResult {
+            segments: vec![],
+            timed_out: false,
+            had_error: false,
+        }));
+    }
+
+    #[tokio::test]
+    async fn live_session_finish_marks_had_error_when_task_panics_despite_existing_segments() {
+        // 回归测试（P1-R1）：已有成功片段，但主任务异常退出（JoinError）时，finish 必须标记 had_error=true 且不判完整
+        let shared = Arc::new(Mutex::new(LiveShared {
+            segments: vec![Segment::new(0.0, 2.0, "前面已成功转写的句子".into())],
+            partials: vec![],
+            error: None,
+            had_error: false,
+        }));
+        let handle = tauri::async_runtime::spawn(async {
+            panic!("模拟实时转写任务意外崩溃");
+        });
+        let session = LiveSession {
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            discard_flag: Arc::new(AtomicBool::new(false)),
+            shared,
+            task: Some(handle),
+        };
+        let res = session.finish(false).await;
+        assert!(!res.segments.is_empty());
+        assert!(res.had_error, "任务 panic 返回 JoinError 时必须标记 had_error=true");
+        assert!(!is_live_result_complete(&res), "异常退出的实时转写绝不能跳过离线全量转写");
     }
 }

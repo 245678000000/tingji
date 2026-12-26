@@ -1,17 +1,16 @@
 @import "tailwindcss";
 
-@custom-variant dark (&:where(.dark, .dark *));
-
 :root {
   --bg: #fbfaf8;
   --panel: #ffffff;
   --sidebar: #f3f1ed;
   --text: #1f1d1a;
   --muted: #6f6a62;
-  --faint: #a29d94;
+  --faint: #847e75;
   --line: #e7e3dc;
   --hover: #ebe8e2;
   --accent: #c2410c;
+  --accent-fg: #ffffff;
   --accent-soft: #fbe9df;
   --ok: #15803d;
   --danger: #b91c1c;
@@ -24,15 +23,21 @@
     --panel: #232220;
     --sidebar: #161513;
     --text: #ece9e3;
-    --muted: #a39e95;
-    --faint: #6d6860;
+    --muted: #b5b0a7;
+    --faint: #969086;
     --line: #34322e;
     --hover: #2b2926;
     --accent: #f08a4b;
+    --accent-fg: #1c1410;
     --accent-soft: #3a2619;
     --ok: #4ade80;
     --danger: #f87171;
     color-scheme: dark;
+  }
+
+  /* 深色模式下主色按钮若仍使用 text-white，自动映射为高对比度前景色以满足 WCAG AA */
+  .bg-accent.text-white {
+    color: var(--accent-fg);
   }
 }
 
@@ -46,6 +51,7 @@
   --color-line: var(--line);
   --color-hover: var(--hover);
   --color-accent: var(--accent);
+  --color-accent-fg: var(--accent-fg);
   --color-accent-soft: var(--accent-soft);
   --color-ok: var(--ok);
   --color-danger: var(--danger);
@@ -92,20 +98,27 @@ button {
   background-clip: content-box;
 }
 
-.field {
-  width: 100%;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: var(--panel);
-  padding: 7px 10px;
-  outline: none;
-  transition: border-color 0.15s, box-shadow 0.15s;
-}
-.field:focus {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+/* 将通用表单类置于 components 层，避免优先级压倒 Tailwind utility 类 */
+@layer components {
+  .field {
+    width: 100%;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    padding: 7px 10px;
+    outline: none;
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  .field:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
 }
 
+.prose-summary {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 .prose-summary h1,
 .prose-summary h2,
 .prose-summary h3 {
@@ -125,11 +138,28 @@ button {
 .prose-summary li:has(> input[type="checkbox"]) { list-style: none; margin-left: -1.3em; }
 .prose-summary input[type="checkbox"] { margin-right: 0.5em; accent-color: var(--accent); }
 .prose-summary code { background: var(--hover); padding: 1px 5px; border-radius: 4px; font-size: 0.9em; }
+.prose-summary pre {
+  overflow-x: auto;
+  max-width: 100%;
+  background: var(--hover);
+  padding: 0.75em 1em;
+  border-radius: 8px;
+  margin: 0.6em 0;
+}
+.prose-summary pre code { background: transparent; padding: 0; }
 .prose-summary blockquote { border-left: 3px solid var(--line); padding-left: 1em; color: var(--muted); }
 .prose-summary hr { border: 0; border-top: 1px solid var(--line); margin: 1.2em 0; }
 .prose-summary strong { font-weight: 600; }
-.prose-summary table { border-collapse: collapse; margin: 0.6em 0; }
+.prose-summary table {
+  display: block;
+  overflow-x: auto;
+  max-width: 100%;
+  width: max-content;
+  border-collapse: collapse;
+  margin: 0.6em 0;
+}
 .prose-summary td, .prose-summary th { border: 1px solid var(--line); padding: 4px 10px; }
+.prose-summary img { max-width: 100%; height: auto; }
 
 @keyframes pulse-ring {
   0% { transform: scale(1); opacity: 0.5; }

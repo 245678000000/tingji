@@ -3,12 +3,96 @@
 //! cpal 的 Stream 在 macOS 上不是 Send，所以放在专用线程里持有。
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, SizedSample};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
+
+/// 录音过程中的定期恢复快照文件名（异常退出/崩溃后重启自动恢复）
+pub const RECOVERY_WAV_NAME: &str = ".active_recovery.wav";
+pub const RECOVERY_META_NAME: &str = ".active_recovery.json";
+/// 后台定期快照间隔（秒）
+const RECOVERY_SNAPSHOT_INTERVAL_SECS: u64 = 15;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RecoveryMeta {
+    pub started_at: String,
+    pub source: Source,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+}
+
+pub fn recovery_wav_path(base: &Path) -> PathBuf {
+    base.join("recordings").join(RECOVERY_WAV_NAME)
+}
+
+pub fn recovery_meta_path(base: &Path) -> PathBuf {
+    base.join("recordings").join(RECOVERY_META_NAME)
+}
+
+/// 将当前录音缓冲原子落盘至 `{base}/recordings/.active_recovery.wav` 与元数据文件（无取消检查入口）。
+#[allow(dead_code)]
+pub fn write_recovery_snapshot(
+    base: &Path,
+    mic: Option<(Vec<f32>, u32)>,
+    system: Option<(Vec<f32>, u32)>,
+    meta: &RecoveryMeta,
+) -> anyhow::Result<()> {
+    let _ = write_recovery_snapshot_cancellable(base, mic, system, meta, None)?;
+    Ok(())
+}
+
+/// 可取消的录音恢复快照落盘：
+/// 在重采样前、混音前与写入 WAV 前核验 `cancelled` 标志：
+/// 收到取消信号时仅停止后续写入，绝不删除磁盘上已经提交的上一版有效恢复快照（P0-R3）。
+/// 恢复文件的删除严格由「放弃录音」或「正式 WAV + Transcript JSON 均持久化成功」的唯一清理入口负责。
+pub fn write_recovery_snapshot_cancellable(
+    base: &Path,
+    mic: Option<(Vec<f32>, u32)>,
+    system: Option<(Vec<f32>, u32)>,
+    meta: &RecoveryMeta,
+    cancelled: Option<&AtomicBool>,
+) -> anyhow::Result<bool> {
+    let is_cancelled = || cancelled.is_some_and(|c| c.load(Ordering::SeqCst));
+    if is_cancelled() {
+        return Ok(false);
+    }
+    let mic_16 = mic.map(|(s, r)| crate::audio::resample(&s, r, crate::audio::TARGET_RATE));
+    if is_cancelled() {
+        return Ok(false);
+    }
+    let sys_16 = system.map(|(s, r)| crate::audio::resample(&s, r, crate::audio::TARGET_RATE));
+    if is_cancelled() {
+        return Ok(false);
+    }
+    let mixed = match (&mic_16, &sys_16) {
+        (Some(m), Some(s)) => mix(m, s),
+        (Some(m), None) => m.clone(),
+        (None, Some(s)) => s.clone(),
+        (None, None) => return Ok(false),
+    };
+    if mixed.len() < crate::audio::TARGET_RATE as usize / 2 || is_cancelled() {
+        return Ok(false);
+    }
+    let wav_bytes = crate::audio::wav_bytes_16k(&mixed)?;
+    if is_cancelled() {
+        return Ok(false);
+    }
+    crate::store::atomic_write(&recovery_wav_path(base), &wav_bytes)?;
+    if let Ok(meta_json) = serde_json::to_vec_pretty(meta) {
+        let _ = crate::store::atomic_write(&recovery_meta_path(base), &meta_json);
+    }
+    Ok(true)
+}
+
+/// 正常停录保存成功或主动放弃录音后清理临时恢复文件。
+pub fn cleanup_recovery_files(base: &Path) {
+    let _ = std::fs::remove_file(recovery_wav_path(base));
+    let _ = std::fs::remove_file(recovery_meta_path(base));
+}
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -84,6 +168,7 @@ pub struct Recording {
     pub clock: Arc<Clock>,
     pub source: Source,
     pub device: Option<String>,
+    pub project_id: Option<String>,
     pub mic_live: Option<LiveTrack>,
     pub sys_live: Option<LiveTrack>,
 }
@@ -130,13 +215,15 @@ where
     f32: cpal::FromSample<T>,
 {
     let mut peak = 0.0f32;
-    let mut out = buf.lock().unwrap();
-    // 落后时钟超过 200ms（设备没送数据的空档），先补静音
     let frames = data.len() / channels.max(1);
+    // 先计算当前有效时钟再获取音频缓冲锁，避免实时回调中出现嵌套双锁
     let expected = (clock.active_secs() * rate as f64) as usize;
+    let mut out = buf.lock().unwrap();
+    // 落后时钟超过 200ms（设备没送数据的空档），先补静音；单次上限 30 秒防止休眠唤醒瞬间巨量分配
     let have = out.len() + frames;
     if expected > have + rate as usize / 5 {
-        let n = expected - have;
+        let max_pad = rate as usize * 30;
+        let n = (expected - have).min(max_pad);
         let len = out.len();
         out.resize(len + n, 0.0);
     }
@@ -229,13 +316,21 @@ fn open_system(clock: Arc<Clock>) -> anyhow::Result<Tap> {
     })
 }
 
-pub fn start(app: AppHandle, source: Source, mic_device: Option<String>) -> anyhow::Result<Recording> {
+pub fn start(
+    app: AppHandle,
+    base: PathBuf,
+    source: Source,
+    mic_device: Option<String>,
+    project_id: Option<String>,
+) -> anyhow::Result<Recording> {
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let (ready_tx, ready_rx) = mpsc::channel::<anyhow::Result<(Option<LiveTrack>, Option<LiveTrack>)>>();
     let clock = Arc::new(Clock::new());
     let clock_t = clock.clone();
 
     let dev_saved = mic_device.clone();
+    let proj_saved = project_id.clone();
+    let started_at = chrono::Local::now().to_rfc3339();
     let handle = std::thread::spawn(move || -> Captured {
         let setup = || -> anyhow::Result<(Option<Tap>, Option<Tap>)> {
             // 先开系统声音：它更容易因为权限/系统版本失败，失败时不必再占用麦克风。
@@ -256,7 +351,18 @@ pub fn start(app: AppHandle, source: Source, mic_device: Option<String>) -> anyh
             }
         };
 
-        // 每 100ms 推送一次两路音量，直到收到停止信号。
+        let mut last_snapshot = Instant::now();
+        let mut last_snap_samples = 0usize;
+        let snapshot_busy = Arc::new(AtomicBool::new(false));
+        let snapshot_cancelled = Arc::new(AtomicBool::new(false));
+        let mut snapshot_handle: Option<JoinHandle<()>> = None;
+        let recovery_meta = RecoveryMeta {
+            started_at,
+            source,
+            project_id,
+        };
+
+        // 每 100ms 推送一次两路音量，并每 15 秒将当前录音缓冲异步原子快照落盘防异常退出丢失。
         loop {
             match stop_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -270,8 +376,52 @@ pub fn start(app: AppHandle, source: Source, mic_device: Option<String>) -> anyh
                             seconds,
                         },
                     );
+
+                    if snapshot_handle.as_ref().is_some_and(|h| h.is_finished()) {
+                        if let Some(h) = snapshot_handle.take() {
+                            let _ = h.join();
+                        }
+                    }
+
+                    if last_snapshot.elapsed() >= Duration::from_secs(RECOVERY_SNAPSHOT_INTERVAL_SECS)
+                        && !snapshot_busy.load(Ordering::SeqCst)
+                        && !snapshot_cancelled.load(Ordering::SeqCst)
+                    {
+                        last_snapshot = Instant::now();
+                        let mic_snap = mic.as_ref().map(|t| (t.buf.lock().unwrap().clone(), t.rate));
+                        let sys_snap = system.as_ref().map(|t| (t.buf.lock().unwrap().clone(), t.rate));
+                        let cur_len = mic_snap.as_ref().map(|(v, _)| v.len()).unwrap_or(0)
+                            + sys_snap.as_ref().map(|(v, _)| v.len()).unwrap_or(0);
+                        if cur_len > last_snap_samples
+                            && snapshot_busy
+                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                        {
+                            last_snap_samples = cur_len;
+                            let busy_c = snapshot_busy.clone();
+                            let cancelled_c = snapshot_cancelled.clone();
+                            let base_c = base.clone();
+                            let meta_c = recovery_meta.clone();
+                            snapshot_handle = Some(std::thread::spawn(move || {
+                                let _ = write_recovery_snapshot_cancellable(
+                                    &base_c,
+                                    mic_snap,
+                                    sys_snap,
+                                    &meta_c,
+                                    Some(&cancelled_c),
+                                );
+                                busy_c.store(false, Ordering::SeqCst);
+                            }));
+                        }
+                    }
                 }
             }
+        }
+        // 停止录音时立即置位取消标志并等待任何在途快照线程彻底结束，
+        // 保证 rec.stop() 返回后再也不会有后台线程重新写出 .active_recovery.wav（P0-4）
+        snapshot_cancelled.store(true, Ordering::SeqCst);
+        if let Some(h) = snapshot_handle.take() {
+            let _ = h.join();
         }
         let total = clock_t.active_secs();
         Captured {
@@ -283,7 +433,16 @@ pub fn start(app: AppHandle, source: Source, mic_device: Option<String>) -> anyh
     let (mic_live, sys_live) = ready_rx
         .recv()
         .map_err(|_| anyhow::anyhow!("录音线程意外退出"))??;
-    Ok(Recording { stop_tx, handle, clock, source, device: dev_saved, mic_live, sys_live })
+    Ok(Recording {
+        stop_tx,
+        handle,
+        clock,
+        source,
+        device: dev_saved,
+        project_id: proj_saved,
+        mic_live,
+        sys_live,
+    })
 }
 
 impl Recording {
@@ -308,6 +467,81 @@ pub fn mix(a: &[f32], b: &[f32]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_snapshot_cancelled_before_or_during_stop_never_resurrects_files() {
+        // 回归测试（P0-4）：取消标志置位并在停录前 join 快照线程后，绝不会复活 .active_recovery.wav / .json
+        let tmp = std::env::temp_dir().join(format!("tingji-snap-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let samples: Vec<f32> = (0..48_000)
+            .map(|i| 0.2 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let meta = RecoveryMeta {
+            started_at: "2026-12-26T12:00:00+08:00".into(),
+            source: Source::Mic,
+            project_id: None,
+        };
+
+        // 1. 已取消时直接跳过，绝不写出文件
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let wrote = write_recovery_snapshot_cancellable(
+            &tmp,
+            Some((samples.clone(), 48_000)),
+            None,
+            &meta,
+            Some(&cancelled),
+        )
+        .unwrap();
+        assert!(!wrote);
+        assert!(!recovery_wav_path(&tmp).exists());
+        assert!(!recovery_meta_path(&tmp).exists());
+
+        // 2. 模拟在途快照线程在停录时被置位取消并 join，再执行 cleanup_recovery_files，事后文件必不复活
+        let in_flight_cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = in_flight_cancel.clone();
+        let tmp_worker = tmp.clone();
+        let meta_worker = meta.clone();
+        let worker = std::thread::spawn(move || {
+            // 模拟采样拷贝完成后的重采样耗时窗口
+            std::thread::sleep(Duration::from_millis(30));
+            let _ = write_recovery_snapshot_cancellable(
+                &tmp_worker,
+                Some((samples, 48_000)),
+                None,
+                &meta_worker,
+                Some(&cancel_worker),
+            );
+        });
+
+        // 停录立刻置位取消并等待在途线程退出，再清理恢复文件
+        in_flight_cancel.store(true, Ordering::SeqCst);
+        worker.join().unwrap();
+        cleanup_recovery_files(&tmp);
+
+        assert!(!recovery_wav_path(&tmp).exists(), "停录清理后绝不能残留或复活恢复 WAV");
+        assert!(!recovery_meta_path(&tmp).exists(), "停录清理后绝不能残留或复活恢复元数据");
+
+        // 3. 回归测试（P0-R3）：先提交一份有效快照，随后在取消状态下再次调用快照函数绝不能删除已有快照
+        let samples2: Vec<f32> = (0..16_000)
+            .map(|i| 0.2 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        assert!(
+            write_recovery_snapshot_cancellable(&tmp, Some((samples2.clone(), 16_000)), None, &meta, None).unwrap()
+        );
+        assert!(recovery_wav_path(&tmp).exists());
+        let cancel_only = AtomicBool::new(true);
+        assert!(
+            !write_recovery_snapshot_cancellable(&tmp, Some((samples2, 16_000)), None, &meta, Some(&cancel_only))
+                .unwrap()
+        );
+        assert!(
+            recovery_wav_path(&tmp).exists(),
+            "取消新快照只应停止后续写入，绝不能提前删掉已提交的恢复快照"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     /// 一边用 afplay 播放音频一边采集系统声音 12 秒，检查能拿到非静音样本。
     /// TINGJI_TEST_AUDIO=/path/a.aiff cargo test --lib loopback -- --ignored --nocapture

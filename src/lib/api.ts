@@ -13,6 +13,7 @@ export interface Speaker {
 }
 
 export type Status = "queued" | "diarizing" | "transcribing" | "summarizing" | "done" | "error";
+export type WorkflowStatus = "" | "extracting" | "synced" | "error";
 
 export interface Transcript {
   id: string;
@@ -28,7 +29,168 @@ export interface Transcript {
   summary: string | null;
   tracks: string[];
   speakers: Speaker[];
+  project_id?: string | null;
+  workflow_status?: WorkflowStatus;
+  workflow_error?: string | null;
+  progress_note?: string | null;
 }
+
+export interface ProjectMember {
+  id: string;
+  name: string;
+  role: string;
+  /** 是否为当前用户本人（双路录音时可将「我」映射为该成员） */
+  is_self?: boolean;
+  /** 常见别名或昵称列表，用于台账负责人规范化 */
+  aliases?: string[];
+}
+
+export interface ProjectTask {
+  id: string;
+  title: string;
+  assignee?: string | null;
+  due?: string | null;
+  status: "todo" | "done";
+  source_transcript_id?: string | null;
+  source_title?: string | null;
+  /** 来源原话所在时间戳（秒），用于跳转回放 */
+  source_timestamp?: number | null;
+  /** 自动勾完该待办的会议记录 ID */
+  completed_by_transcript_id?: string | null;
+  /** 自动勾完该待办的会议标题 */
+  completed_by_title?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectDecision {
+  id: string;
+  content: string;
+  rationale?: string | null;
+  source_transcript_id?: string | null;
+  source_title?: string | null;
+  /** 来源原话所在时间戳（秒），用于跳转回放 */
+  source_timestamp?: number | null;
+  created_at: string;
+}
+
+export interface ProjectReport {
+  id: string;
+  kind: "weekly" | "retrospective" | "action_items" | "custom" | string;
+  title: string;
+  content: string;
+  created_at: string;
+}
+
+/** 跨会议问答引用的原话证据条目 */
+export interface ProjectCitation {
+  transcript_id: string;
+  title: string;
+  start_secs: number;
+  timestamp: string;
+  excerpt: string;
+}
+
+export interface ProjectChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  /** 助手回答关联的原话证据列表 */
+  citations?: ProjectCitation[];
+  created_at: string;
+}
+
+/** 后台任务入队受理结果 */
+export interface JobEnqueueResult {
+  status: "queued" | "already_running" | "rejected";
+  message?: string | null;
+}
+
+/** 批量沉淀项目会议的入队统计结果 */
+export interface BatchSyncResult {
+  queued: number;
+  skipped_running: number;
+  skipped_ineligible: number;
+}
+
+/** 单次会议沉淀到项目台账的批次记录（用于支持一键撤销沉淀） */
+export interface ProjectSyncBatch {
+  id: string;
+  transcript_id: string;
+  transcript_title: string;
+  added_task_ids: string[];
+  completed_task_ids: string[];
+  added_decision_ids: string[];
+  created_at: string;
+}
+
+/** 台账沉淀完成后后端推送的增量摘要事件载荷 */
+export interface ProjectSyncSummaryEvent {
+  project_id: string;
+  project_name: string;
+  transcript_id: string;
+  transcript_title: string;
+  added_tasks: number;
+  completed_tasks: number;
+  added_decisions: number;
+}
+
+export interface ProjectWorkflowConfig {
+  auto_extract: boolean;
+  auto_update_overview: boolean;
+  summary_prompt: string;
+  export_subdir: string;
+}
+
+/** 项目工作流局部补丁，避免并发修改不同配置开关时互相覆盖 */
+export interface ProjectWorkflowPatch {
+  auto_extract?: boolean;
+  auto_update_overview?: boolean;
+  summary_prompt?: string;
+  export_subdir?: string;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  color: string;
+  description: string;
+  glossary: string[];
+  members: ProjectMember[];
+  workflow: ProjectWorkflowConfig;
+  overview?: string | null;
+  overview_updated_at?: string | null;
+  tasks: ProjectTask[];
+  decisions: ProjectDecision[];
+  reports: ProjectReport[];
+  chat_history: ProjectChatMessage[];
+  /** 各场会议沉淀批次记录，用于支持撤销 */
+  sync_batches?: ProjectSyncBatch[];
+  archived: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectMetaPatch {
+  name?: string;
+  color?: string;
+  description?: string;
+  glossary?: string[];
+  members?: ProjectMember[];
+  workflow?: ProjectWorkflowPatch;
+  archived?: boolean;
+}
+
+export const PROJECT_COLORS = [
+  "#c2410c",
+  "#0284c7",
+  "#059669",
+  "#7c3aed",
+  "#d97706",
+  "#be185d",
+  "#0f766e",
+  "#4f46e5",
+];
 
 export type RecordSource = "both" | "mic" | "system";
 
@@ -48,6 +210,7 @@ export interface RecordingStatus {
   paused: boolean;
   source: RecordSource;
   device: string | null;
+  project_id: string | null;
   seconds: number;
   live: boolean;
   live_snapshot: LiveSnapshot | null;
@@ -109,32 +272,117 @@ export const api = {
 
   listInputDevices: () => invoke<string[]>("list_input_devices"),
   recordingStatus: () => invoke<RecordingStatus | null>("recording_status"),
-  startRecording: (source: RecordSource, device: string | null, live: boolean) =>
-    invoke<void>("start_recording", { source, device, live }),
+  startRecording: (source: RecordSource, device: string | null, live: boolean, projectId?: string | null) =>
+    invoke<void>("start_recording", { source, device, live, projectId: projectId ?? null }),
   pauseRecording: (paused: boolean) => invoke<void>("pause_recording", { paused }),
-  stopRecording: (discard: boolean, title?: string) =>
-    invoke<Transcript | null>("stop_recording", { discard, title: title ?? null }),
+  stopRecording: (discard: boolean, title?: string, projectId?: string | null) =>
+    invoke<Transcript | null>("stop_recording", {
+      discard,
+      title: title ?? null,
+      projectId: projectId ?? null,
+    }),
+  forceExitApp: () => invoke<void>("force_exit_app"),
 
-  importFiles: (paths: string[]) => invoke<Transcript[]>("import_files", { paths }),
+  importFiles: (paths: string[], projectId?: string | null) =>
+    invoke<Transcript[]>("import_files", { paths, projectId: projectId ?? null }),
   listTranscripts: () => invoke<Transcript[]>("list_transcripts"),
   deleteTranscript: (id: string) => invoke<void>("delete_transcript", { id }),
   renameTranscript: (id: string, title: string) => invoke<void>("rename_transcript", { id, title }),
+  assignTranscriptProject: (id: string, projectId: string | null) =>
+    invoke<Transcript>("assign_transcript_project", { id, projectId }),
   aiRenameTranscript: (id: string) => invoke<string>("ai_rename_transcript", { id }),
   updateSegment: (id: string, index: number, text: string) =>
     invoke<void>("update_segment", { id, index, text }),
   updateSummary: (id: string, summary: string) => invoke<void>("update_summary", { id, summary }),
   renameSpeaker: (id: string, speaker: string, name: string) =>
-    invoke<void>("rename_speaker", { id, speaker, name }),
+    invoke<number>("rename_speaker", { id, speaker, name }),
   setSegmentSpeaker: (id: string, index: number, speaker: string) =>
     invoke<void>("set_segment_speaker", { id, index, speaker }),
-  retranscribe: (id: string) => invoke<void>("retranscribe", { id }),
-  resummarize: (id: string) => invoke<void>("resummarize", { id }),
+  retranscribe: (id: string) => invoke<JobEnqueueResult>("retranscribe", { id }),
+  resummarize: (id: string) => invoke<JobEnqueueResult>("resummarize", { id }),
+  syncTranscriptToProject: (id: string) => invoke<JobEnqueueResult>("sync_transcript_to_project", { id }),
+  syncAllProjectTranscripts: (projectId: string) =>
+    invoke<BatchSyncResult>("sync_all_project_transcripts", { projectId }),
+  undoProjectSync: (projectId: string, transcriptId: string) =>
+    invoke<Project>("undo_project_sync", { projectId, transcriptId }),
   saveTextFile: (path: string, content: string) => invoke<void>("save_text_file", { path, content }),
   exportAudio: (srcPath: string, destPath: string) =>
     invoke<void>("export_audio", { srcPath, destPath }),
+
+  // ---------- 项目工作流 ----------
+  listProjects: () => invoke<Project[]>("list_projects"),
+  getProject: (id: string) => invoke<Project>("get_project", { id }),
+  createProject: (name: string, color?: string, description?: string) =>
+    invoke<Project>("create_project", { name, color: color ?? null, description: description ?? null }),
+  updateProjectMeta: (id: string, patch: ProjectMetaPatch) =>
+    invoke<Project>("update_project_meta", { id, patch }),
+  deleteProject: (id: string) => invoke<void>("delete_project", { id }),
+  refreshProjectOverview: (id: string) => invoke<Project>("refresh_project_overview", { id }),
+  updateProjectOverview: (id: string, overview: string) =>
+    invoke<Project>("update_project_overview", { id, overview }),
+  addProjectTask: (projectId: string, title: string, assignee?: string | null, due?: string | null) =>
+    invoke<Project>("add_project_task", {
+      projectId,
+      title,
+      assignee: assignee ?? null,
+      due: due ?? null,
+    }),
+  updateProjectTask: (
+    projectId: string,
+    taskId: string,
+    patch: { title?: string; assignee?: string; due?: string; status?: "todo" | "done" },
+  ) =>
+    invoke<Project>("update_project_task", {
+      projectId,
+      taskId,
+      title: patch.title ?? null,
+      assignee: patch.assignee ?? null,
+      due: patch.due ?? null,
+      status: patch.status ?? null,
+    }),
+  deleteProjectTask: (projectId: string, taskId: string) =>
+    invoke<Project>("delete_project_task", { projectId, taskId }),
+  addProjectDecision: (projectId: string, content: string, rationale?: string | null) =>
+    invoke<Project>("add_project_decision", {
+      projectId,
+      content,
+      rationale: rationale ?? null,
+    }),
+  updateProjectDecision: (
+    projectId: string,
+    decisionId: string,
+    patch: { content?: string; rationale?: string },
+  ) =>
+    invoke<Project>("update_project_decision", {
+      projectId,
+      decisionId,
+      content: patch.content ?? null,
+      rationale: patch.rationale ?? null,
+    }),
+  deleteProjectDecision: (projectId: string, decisionId: string) =>
+    invoke<Project>("delete_project_decision", { projectId, decisionId }),
+  askProject: (projectId: string, question: string) =>
+    invoke<Project>("ask_project", { projectId, question }),
+  clearProjectChat: (projectId: string) => invoke<Project>("clear_project_chat", { projectId }),
+  generateProjectReport: (projectId: string, kind: string, customInstruction?: string | null) =>
+    invoke<Project>("generate_project_report", {
+      projectId,
+      kind,
+      customInstruction: customInstruction ?? null,
+    }),
+  deleteProjectReport: (projectId: string, reportId: string) =>
+    invoke<Project>("delete_project_report", { projectId, reportId }),
+  exportProjectMarkdown: (projectId: string) =>
+    invoke<string>("export_project_markdown", { projectId }),
 };
 
 export const AUDIO_EXTENSIONS = ["mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "mp4", "mov", "mkv", "webm", "caf", "aiff"];
+
+/** 判断当前按键事件是否处于输入法（IME）组字阶段，防止中文拼字敲回车时误触发提交。 */
+export function isImeComposing(e: { nativeEvent?: { isComposing?: boolean }; keyCode?: number }): boolean {
+  const nativeKeyCode = (e.nativeEvent as { keyCode?: number } | undefined)?.keyCode;
+  return Boolean(e.nativeEvent?.isComposing || e.keyCode === 229 || nativeKeyCode === 229);
+}
 
 export function fmtClock(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -162,6 +410,12 @@ export function fmtDate(iso: string): string {
   y.setDate(now.getDate() - 1);
   if (d.toDateString() === y.toDateString()) return `昨天 ${time}`;
   return d.toLocaleDateString("zh-CN", { month: "long", day: "numeric" }) + ` ${time}`;
+}
+
+export function fmtShortDate(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+  return d.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" });
 }
 
 export function fmtBytes(n: number): string {
@@ -199,7 +453,7 @@ export function speakerName(t: Transcript, id?: string | null): string | null {
 
 export const isBusy = (s: Status) => s === "queued" || s === "diarizing" || s === "transcribing" || s === "summarizing";
 
-export function exportContent(t: Transcript, format: ExportFormat): string {
+export function exportContent(t: Transcript, format: ExportFormat, projectName?: string): string {
   const who = (s: Segment) => {
     const n = speakerName(t, s.speaker);
     return n ? `${n}：` : "";
@@ -231,7 +485,15 @@ export function exportContent(t: Transcript, format: ExportFormat): string {
       return out.join("\n");
     }
     case "md": {
-      const lines = [`# ${t.title}`, "", `> ${new Date(t.created_at).toLocaleString("zh-CN")} · ${fmtDuration(t.duration)}`, ""];
+      const meta = [
+        new Date(t.created_at).toLocaleString("zh-CN"),
+        projectName ? `项目：${projectName}` : "",
+        fmtDuration(t.duration),
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      const lines = [`# ${t.title}`, "", `> ${meta}`, ""];
+      if (t.progress_note?.trim()) lines.push(`> 阶段进展：${t.progress_note.trim()}`, "");
       if (t.summary) lines.push(t.summary.trim(), "", "---", "");
       lines.push("## 转录稿", "");
       for (const s of t.segments) {

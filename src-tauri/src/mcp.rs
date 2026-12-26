@@ -2,6 +2,7 @@
 //! 启动方式：`tingji --mcp`（可选 `--data-dir <PATH>` 或环境变量 `TINGJI_DATA_DIR`）。
 //! 使用标准 JSON-RPC 2.0 over stdio，零外部运行时依赖，供 Claude / Cursor / Claude Code / Antigravity 等直接读取会议记录。
 
+use crate::project;
 use crate::settings;
 use crate::store::{self, Transcript};
 use serde_json::{json, Value};
@@ -9,6 +10,10 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 const APP_IDENTIFIER: &str = "dev.tingji.app";
+/// 单条 MCP 报文体与单行 JSON 硬上限（16 MiB），防止畸形或超长无换行输入导致 OOM/abort。
+const MAX_CONTENT_LENGTH: usize = 16 * 1024 * 1024;
+/// Content-Length 模式下 HTTP 风格头部累计上限（64 KiB），同样严格受限防 OOM。
+const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 /// 解析与 Tauri `app_data_dir()` 完全一致的数据目录路径（无需初始化 GUI 环境）。
 pub fn resolve_data_dir(custom: Option<PathBuf>) -> anyhow::Result<PathBuf> {
@@ -42,7 +47,7 @@ pub fn resolve_data_dir(custom: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     }
 }
 
-/// 生成供用户在设置页一键复制的標準 mcpServers JSON 配置。
+/// 生成供用户在设置页一键复制的标准 mcpServers JSON 配置。
 pub fn client_config_json() -> String {
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
@@ -66,13 +71,16 @@ pub fn claude_code_cmd() -> String {
     format!("claude mcp add --scope user tingji -- \"{exe}\" --mcp")
 }
 
+/// 安全查找会议记录（先校验 ID 白名单再直接读盘，杜绝路径穿越）。
 fn find_transcript(base: &PathBuf, id_or_prefix: &str) -> anyhow::Result<Transcript> {
     let q = id_or_prefix.trim();
     if q.is_empty() {
         anyhow::bail!("参数 id 不能为空");
     }
-    if let Ok(t) = store::load(base, q) {
-        return Ok(t);
+    if store::validate_id(q).is_ok() {
+        if let Ok(t) = store::load(base, q) {
+            return Ok(t);
+        }
     }
     let matches: Vec<Transcript> = store::list(base)
         .into_iter()
@@ -122,19 +130,49 @@ fn tools_schema() -> Value {
                         "query": {
                             "type": "string",
                             "description": "可选过滤词（匹配标题或总结纪要）"
+                        },
+                        "project_id": {
+                            "type": "string",
+                            "description": "可选：只列出指定项目下的会议（支持项目 ID、前缀或名称）"
                         }
                     }
                 }
             },
             {
+                "name": "list_projects",
+                "description": "列出「听记」中的所有项目空间，包含项目简介、会议数量、待办进度与关键决策数。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "get_project_overview",
+                "description": "获取指定项目的完整工作流全景（Markdown 格式），包含项目背景、常驻成员、专有词表、滚动总览、待办清单、决策日志与历次会议时间线。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": {
+                            "type": "string",
+                            "description": "项目 ID（支持完整 UUID、唯一前缀或项目名称）"
+                        }
+                    },
+                    "required": ["id"]
+                }
+            },
+            {
                 "name": "search_transcripts",
-                "description": "按关键词跨所有会议全文搜索标题、AI 纪要与逐字稿原话，返回命中的会议、说话人及 [MM:SS] 时间戳原话片段。",
+                "description": "按关键词跨会议（可限定项目）全文搜索标题、AI 纪要与逐字稿原话，返回命中的会议、说话人及 [MM:SS] 时间戳原话片段。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "query": {
                             "type": "string",
                             "description": "搜索关键词（多个词可用空格分隔）"
+                        },
+                        "project_id": {
+                            "type": "string",
+                            "description": "可选：限定只搜索指定项目下的会议（支持项目 ID、前缀或名称）"
                         },
                         "limit": {
                             "type": "integer",
@@ -147,7 +185,7 @@ fn tools_schema() -> Value {
             },
             {
                 "name": "get_transcript",
-                "description": "获取指定会议记录的完整信息，包含元信息、Markdown 会议纪要与带时间戳和说话人的完整逐字稿。",
+                "description": "获取指定会议记录的完整信息，包含元信息、所属项目、Markdown 会议纪要与带时间戳和说话人的完整逐字稿。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -176,7 +214,7 @@ fn tools_schema() -> Value {
                         },
                         "summary": {
                             "type": "string",
-                            "description": "Markdown 格式的会议纪要正文"
+                            "description": "Markdown 格式的会议纪要正文（不可为空）"
                         },
                         "title": {
                             "type": "string",
@@ -218,9 +256,27 @@ fn call_tool(base: &PathBuf, name: &str, args: &Value) -> anyhow::Result<String>
                 .unwrap_or("")
                 .trim()
                 .to_lowercase();
+            let project_filter = args
+                .get("project_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let target_pid = match project_filter {
+                Some(pf) => Some(project::find_by_id_or_prefix(base, pf)?.id),
+                None => None,
+            };
+            let projects_map: std::collections::HashMap<String, String> = project::list(base)
+                .into_iter()
+                .map(|p| (p.id, p.name))
+                .collect();
             let items: Vec<Transcript> = store::list(base)
                 .into_iter()
                 .filter(|t| {
+                    if let Some(ref pid) = target_pid {
+                        if t.project_id.as_deref() != Some(pid.as_str()) {
+                            return false;
+                        }
+                    }
                     if q.is_empty() {
                         return true;
                     }
@@ -237,14 +293,21 @@ fn call_tool(base: &PathBuf, name: &str, args: &Value) -> anyhow::Result<String>
             for t in items {
                 let spks: Vec<&str> = t.speakers.iter().map(|s| s.name.as_str()).collect();
                 let spk_str = if spks.is_empty() { String::new() } else { format!(" · 说话人：{}", spks.join("、")) };
+                let proj_str = t
+                    .project_id
+                    .as_ref()
+                    .and_then(|pid| projects_map.get(pid))
+                    .map(|n| format!(" · 项目：{n}"))
+                    .unwrap_or_default();
                 out.push_str(&format!(
-                    "- **{}** (`id`: `{}`)\n  时间：{} · 时长：{} · 状态：{} · 段落数：{}{}\n",
+                    "- **{}** (`id`: `{}`)\n  时间：{} · 时长：{} · 状态：{} · 段落数：{}{}{}\n",
                     t.title,
                     t.id,
                     t.created_at,
                     fmt_mmss(t.duration),
                     t.status,
                     t.segments.len(),
+                    proj_str,
                     spk_str
                 ));
                 if let Some(sum) = &t.summary {
@@ -265,6 +328,49 @@ fn call_tool(base: &PathBuf, name: &str, args: &Value) -> anyhow::Result<String>
             Ok(out)
         }
 
+        "list_projects" => {
+            let projects = project::list(base);
+            if projects.is_empty() {
+                return Ok("当前还没有创建项目。".into());
+            }
+            let all_ts = store::list_meta(base);
+            let mut out = format!("共 {} 个项目：\n\n", projects.len());
+            for p in projects {
+                let m_count = all_ts
+                    .iter()
+                    .filter(|t| t.project_id.as_deref() == Some(p.id.as_str()))
+                    .count();
+                let todo = p.tasks.iter().filter(|t| t.status != "done").count();
+                let done = p.tasks.iter().filter(|t| t.status == "done").count();
+                let archived_tag = if p.archived { " [已归档]" } else { "" };
+                out.push_str(&format!(
+                    "- **{}**{} (`id`: `{}`)\n  会议：{} 场 · 待办：{} 进行中 / {} 已完成 · 决策：{} 条\n",
+                    p.name,
+                    archived_tag,
+                    p.id,
+                    m_count,
+                    todo,
+                    done,
+                    p.decisions.len()
+                ));
+                if !p.description.trim().is_empty() {
+                    let desc: String = p.description.trim().chars().take(120).collect();
+                    out.push_str(&format!("  简介：{desc}\n"));
+                }
+            }
+            Ok(out)
+        }
+
+        "get_project_overview" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let p = project::find_by_id_or_prefix(base, id)?;
+            let ts: Vec<store::TranscriptMeta> = store::list_meta(base)
+                .into_iter()
+                .filter(|t| t.project_id.as_deref() == Some(p.id.as_str()))
+                .collect();
+            Ok(project::format_project_markdown_with_meta(&p, &ts))
+        }
+
         "search_transcripts" => {
             let raw_q = args
                 .get("query")
@@ -274,9 +380,26 @@ fn call_tool(base: &PathBuf, name: &str, args: &Value) -> anyhow::Result<String>
             if raw_q.is_empty() {
                 anyhow::bail!("搜索词 query 不能为空");
             }
+            let project_filter = args
+                .get("project_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let target_pid = match project_filter {
+                Some(pf) => Some(project::find_by_id_or_prefix(base, pf)?.id),
+                None => None,
+            };
+
             let terms: Vec<String> = raw_q.split_whitespace().map(|s| s.to_lowercase()).collect();
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20).clamp(1, 50) as usize;
-            let all = store::list(base);
+            let all: Vec<Transcript> = store::list(base)
+                .into_iter()
+                .filter(|t| {
+                    target_pid
+                        .as_deref()
+                        .is_none_or(|pid| t.project_id.as_deref() == Some(pid))
+                })
+                .collect();
             let mut hits = Vec::new();
 
             'outer: for t in &all {
@@ -324,7 +447,12 @@ fn call_tool(base: &PathBuf, name: &str, args: &Value) -> anyhow::Result<String>
             let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let include_segments = args.get("include_segments").and_then(|v| v.as_bool()).unwrap_or(true);
             let t = find_transcript(base, id)?;
-            Ok(store::format_markdown(&t, include_segments))
+            let proj_name = t
+                .project_id
+                .as_deref()
+                .and_then(|pid| project::load(base, pid).ok())
+                .map(|p| p.name);
+            Ok(store::format_markdown_with_project(&t, proj_name.as_deref(), include_segments))
         }
 
         "save_summary" => {
@@ -332,14 +460,29 @@ fn call_tool(base: &PathBuf, name: &str, args: &Value) -> anyhow::Result<String>
             let summary = args
                 .get("summary")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("缺少参数 summary"))?;
-            let mut t = find_transcript(base, id)?;
-            if let Some(title) = args.get("title").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                t.title = title.to_string();
-            }
-            t.summary = Some(summary.trim().to_string());
-            save_with_export(base, &t)?;
-            Ok(format!("已将会议纪要保存到「{}」（`{}`）。", t.title, t.id))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("参数 summary 不能为空"))?
+                .to_string();
+            let new_title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let resolved_id = find_transcript(base, id)?.id;
+            // 在跨进程文件锁内重读最新记录并仅打字段补丁，防止覆盖桌面端同时修改的归属/逐字稿/台账状态（P1-10）
+            let (updated, ()) = store::update_transcript_locked(base, &resolved_id, |latest| {
+                if let Some(ref title) = new_title {
+                    latest.title = title.clone();
+                    latest.title_rev = latest.title_rev.saturating_add(1);
+                }
+                latest.summary = Some(summary.clone());
+                latest.summary_rev = latest.summary_rev.saturating_add(1);
+                Ok(())
+            })?;
+            sync_export_after_save(base, &updated)?;
+            Ok(format!("已将会议纪要保存到「{}」（`{}`）。", updated.title, updated.id))
         }
 
         "rename_transcript" => {
@@ -349,21 +492,41 @@ fn call_tool(base: &PathBuf, name: &str, args: &Value) -> anyhow::Result<String>
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("新标题 title 不能为空"))?;
-            let mut t = find_transcript(base, id)?;
-            t.title = title.to_string();
-            save_with_export(base, &t)?;
-            Ok(format!("已重命名为「{}」（`{}`）。", t.title, t.id))
+                .ok_or_else(|| anyhow::anyhow!("新标题 title 不能为空"))?
+                .to_string();
+            let resolved_id = find_transcript(base, id)?.id;
+            let (updated, ()) = store::update_transcript_locked(base, &resolved_id, |latest| {
+                latest.title = title.clone();
+                latest.title_rev = latest.title_rev.saturating_add(1);
+                Ok(())
+            })?;
+            sync_export_after_save(base, &updated)?;
+            Ok(format!("已重命名为「{}」（`{}`）。", updated.title, updated.id))
         }
 
         other => anyhow::bail!("未知的工具：{other}"),
     }
 }
 
-fn save_with_export(base: &PathBuf, t: &Transcript) -> anyhow::Result<()> {
-    store::save(base, t)?;
+/// 同步自动导出目录（若归属项目仅只读刷新项目总览 Markdown，绝不无锁覆写 project.json）。
+fn sync_export_after_save(base: &PathBuf, t: &Transcript) -> anyhow::Result<()> {
     let s = settings::load(base);
-    store::sync_export_markdown(&s.export_dir, t);
+    if s.export_dir.trim().is_empty() {
+        return Ok(());
+    }
+    if let Some(pid) = t.project_id.as_deref() {
+        if let Ok(p) = project::load(base, pid) {
+            let sub = project::export_subdir_name_unique(base, &p);
+            let _ = store::sync_export_markdown_in_subdir(&s.export_dir, Some(&sub), Some(&p.name), t);
+            let metas: Vec<store::TranscriptMeta> = store::list_meta(base)
+                .into_iter()
+                .filter(|m| m.project_id.as_deref() == Some(pid))
+                .collect();
+            let _ = project::sync_project_overview_markdown_readonly(&s.export_dir, &sub, &p, &metas);
+            return Ok(());
+        }
+    }
+    let _ = store::sync_export_markdown(&s.export_dir, t);
     Ok(())
 }
 
@@ -403,7 +566,7 @@ fn handle_request(base: &PathBuf, req: &Value) -> Option<Value> {
                     "name": "tingji",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "听记（Tingji）本地会议录音与转写库。可调用 list_transcripts 查看最近会议，search_transcripts 搜索某句话，get_transcript 读取完整纪要与逐字稿，或用 save_summary 写回整理后的纪要。"
+                "instructions": "听记（Tingji）本地会议录音、项目工作流与转写库。可调用 list_projects 查看所有项目空间，get_project_overview 读取项目滚动总览/待办/决策全景，list_transcripts 按项目或关键词查看会议，search_transcripts（支持 project_id 过滤）跨会议搜索原话，get_transcript 读取完整纪要与逐字稿，或用 save_summary / rename_transcript 写回整理结果。也支持直接读取资源 tingji://transcript/{id} 与 tingji://project/{id}。"
             }))
         }
 
@@ -427,43 +590,90 @@ fn handle_request(base: &PathBuf, req: &Value) -> Option<Value> {
         }
 
         "resources/list" => {
-            let resources: Vec<Value> = store::list(base)
+            let mut resources: Vec<Value> = project::list(base)
                 .into_iter()
-                .filter(|t| t.status == "done")
-                .take(30)
-                .map(|t| {
+                .take(20)
+                .map(|p| {
                     json!({
-                        "uri": format!("tingji://transcript/{}", t.id),
-                        "name": t.title,
-                        "description": format!("{} · {}", t.created_at, fmt_mmss(t.duration)),
+                        "uri": format!("tingji://project/{}", p.id),
+                        "name": format!("项目：{}", p.name),
+                        "description": format!("待办 {} · 决策 {}", p.tasks.len(), p.decisions.len()),
                         "mimeType": "text/markdown"
                     })
                 })
                 .collect();
+            resources.extend(
+                store::list(base)
+                    .into_iter()
+                    .filter(|t| t.status == "done")
+                    .take(30)
+                    .map(|t| {
+                        json!({
+                            "uri": format!("tingji://transcript/{}", t.id),
+                            "name": t.title,
+                            "description": format!("{} · {}", t.created_at, fmt_mmss(t.duration)),
+                            "mimeType": "text/markdown"
+                        })
+                    }),
+            );
             ok(json!({ "resources": resources }))
         }
 
         "resources/templates/list" => ok(json!({
-            "resourceTemplates": [{
-                "uriTemplate": "tingji://transcript/{id}",
-                "name": "听记会议记录",
-                "description": "根据会议 ID 读取 Markdown 格式的纪要与逐字稿",
-                "mimeType": "text/markdown"
-            }]
+            "resourceTemplates": [
+                {
+                    "uriTemplate": "tingji://transcript/{id}",
+                    "name": "听记会议记录",
+                    "description": "根据会议 ID 读取 Markdown 格式的纪要与逐字稿",
+                    "mimeType": "text/markdown"
+                },
+                {
+                    "uriTemplate": "tingji://project/{id}",
+                    "name": "听记项目全景",
+                    "description": "根据项目 ID 或名称读取 Markdown 格式的项目总览、待办与决策日志",
+                    "mimeType": "text/markdown"
+                }
+            ]
         })),
 
         "resources/read" => {
             let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
-            let tid = uri.strip_prefix("tingji://transcript/").unwrap_or(uri);
-            match find_transcript(base, tid) {
-                Ok(t) => ok(json!({
-                    "contents": [{
-                        "uri": format!("tingji://transcript/{}", t.id),
-                        "mimeType": "text/markdown",
-                        "text": store::format_markdown(&t, true)
-                    }]
-                })),
-                Err(e) => err(-32602, e.to_string()),
+            if let Some(pid) = uri.strip_prefix("tingji://project/") {
+                match project::find_by_id_or_prefix(base, pid) {
+                    Ok(p) => {
+                        let metas: Vec<store::TranscriptMeta> = store::list_meta(base)
+                            .into_iter()
+                            .filter(|t| t.project_id.as_deref() == Some(p.id.as_str()))
+                            .collect();
+                        ok(json!({
+                            "contents": [{
+                                "uri": format!("tingji://project/{}", p.id),
+                                "mimeType": "text/markdown",
+                                "text": project::format_project_markdown_with_meta(&p, &metas)
+                            }]
+                        }))
+                    }
+                    Err(e) => err(-32602, e.to_string()),
+                }
+            } else {
+                let tid = uri.strip_prefix("tingji://transcript/").unwrap_or(uri);
+                match find_transcript(base, tid) {
+                    Ok(t) => {
+                        let proj_name = t
+                            .project_id
+                            .as_deref()
+                            .and_then(|pid| project::load(base, pid).ok())
+                            .map(|p| p.name);
+                        ok(json!({
+                            "contents": [{
+                                "uri": format!("tingji://transcript/{}", t.id),
+                                "mimeType": "text/markdown",
+                                "text": store::format_markdown_with_project(&t, proj_name.as_deref(), true)
+                            }]
+                        }))
+                    }
+                    Err(e) => err(-32602, e.to_string()),
+                }
             }
         }
 
@@ -473,43 +683,140 @@ fn handle_request(base: &PathBuf, req: &Value) -> Option<Value> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Framing {
     Line,
     ContentLength,
 }
 
-fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(Value, Framing)>> {
+enum ReadOutcome {
+    Message(Value, Framing),
+    ParseError(String, Framing),
+    Eof,
+}
+
+/// 有界行读取：严格限制单行读取字节数不超过 `max_bytes`，
+/// 防止客户端发送超长单行 JSON 或无换行连续流导致内存耗尽（P2-2）。
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+    let mut buf: Vec<u8> = Vec::new();
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return Ok(None); // EOF
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
         }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("输入单行长度超出上限（> {max_bytes} 字节）"),
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let avail_len = available.len();
+        if buf.len().saturating_add(avail_len) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("输入单行长度超出上限（> {max_bytes} 字节）"),
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+    String::from_utf8(buf).map(Some).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("输入包含非法 UTF-8 字节序列：{e}"))
+    })
+}
+
+/// 读取一条 JSON-RPC 报文（带显式首行/头部总量/正文上限）：
+/// - 首行、后续全部头部累计与单行 JSON 均使用有界行读取，杜绝无换行流 OOM；
+/// - 完整大小写无关解析 `Content-Length` 头并限制 ≤ 16MB；
+/// - 单条非法 JSON 返回 `ParseError`，由主循环回复 `-32700` 后继续服务。
+fn read_message<R: BufRead>(reader: &mut R) -> io::Result<ReadOutcome> {
+    read_message_with_limits(reader, MAX_CONTENT_LENGTH, MAX_HEADER_BYTES)
+}
+
+fn read_message_with_limits<R: BufRead>(
+    reader: &mut R,
+    max_content_len: usize,
+    max_header_bytes: usize,
+) -> io::Result<ReadOutcome> {
+    loop {
+        let Some(line) = read_bounded_line(reader, max_content_len)? else {
+            return Ok(ReadOutcome::Eof);
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("Content-Length:").or_else(|| trimmed.strip_prefix("content-length:")) {
-            let len: usize = rest
-                .trim()
-                .parse()
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            // 读完剩余头部直到空行
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest_lc) = lower.strip_prefix("content-length:") {
+            let mut header_bytes = line.len();
+            if header_bytes > max_header_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("请求头累计长度超出上限（> {max_header_bytes} 字节）"),
+                ));
+            }
+            let len: usize = match rest_lc.trim().parse() {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok(ReadOutcome::ParseError(
+                        format!("无效的 Content-Length: {e}"),
+                        Framing::ContentLength,
+                    ));
+                }
+            };
+            // 有界读取剩余头部直到空行
             loop {
-                let mut hdr = String::new();
-                if reader.read_line(&mut hdr)? == 0 || hdr.trim().is_empty() {
-                    break;
+                let remain = max_header_bytes.saturating_sub(header_bytes);
+                if remain == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("请求头累计长度超出上限（> {max_header_bytes} 字节）"),
+                    ));
+                }
+                match read_bounded_line(reader, remain)? {
+                    None => break,
+                    Some(hdr) => {
+                        header_bytes = header_bytes.saturating_add(hdr.len());
+                        if hdr.trim().is_empty() {
+                            break;
+                        }
+                    }
                 }
             }
+            if len > max_content_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Content-Length 超出上限（{len} > {max_content_len}）"),
+                ));
+            }
             let mut buf = vec![0u8; len];
-            reader.read_exact(&mut buf)?;
-            let val: Value = serde_json::from_slice(&buf)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            return Ok(Some((val, Framing::ContentLength)));
+            if let Err(e) = reader.read_exact(&mut buf) {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    return Ok(ReadOutcome::Eof);
+                }
+                return Err(e);
+            }
+            return match serde_json::from_slice::<Value>(&buf) {
+                Ok(val) => Ok(ReadOutcome::Message(val, Framing::ContentLength)),
+                Err(e) => Ok(ReadOutcome::ParseError(
+                    format!("JSON 解析失败: {e}"),
+                    Framing::ContentLength,
+                )),
+            };
         }
-        let val: Value = serde_json::from_str(trimmed)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        return Ok(Some((val, Framing::Line)));
+        return match serde_json::from_str::<Value>(trimmed) {
+            Ok(val) => Ok(ReadOutcome::Message(val, Framing::Line)),
+            Err(e) => Ok(ReadOutcome::ParseError(format!("JSON 解析失败: {e}"), Framing::Line)),
+        };
     }
 }
 
@@ -527,6 +834,28 @@ fn write_message<W: Write>(writer: &mut W, msg: &Value, framing: Framing) -> io:
     writer.flush()
 }
 
+fn serve_io<R: BufRead, W: Write>(base: &PathBuf, reader: &mut R, writer: &mut W) -> io::Result<()> {
+    loop {
+        match read_message(reader)? {
+            ReadOutcome::Eof => break,
+            ReadOutcome::ParseError(msg, framing) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": msg }
+                });
+                write_message(writer, &err_resp, framing)?;
+            }
+            ReadOutcome::Message(req, framing) => {
+                if let Some(resp) = handle_request(base, &req) {
+                    write_message(writer, &resp, framing)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 运行阻塞式 stdio MCP 循环，直到标准输入关闭。
 pub fn serve(data_dir: Option<PathBuf>) -> anyhow::Result<()> {
     let base = resolve_data_dir(data_dir)?;
@@ -535,12 +864,7 @@ pub fn serve(data_dir: Option<PathBuf>) -> anyhow::Result<()> {
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
-
-    while let Some((req, framing)) = read_message(&mut reader)? {
-        if let Some(resp) = handle_request(&base, &req) {
-            write_message(&mut writer, &resp, framing)?;
-        }
-    }
+    serve_io(&base, &mut reader, &mut writer)?;
     Ok(())
 }
 
@@ -574,7 +898,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_lifecycle_and_tools_work() {
+    fn mcp_lifecycle_projects_resources_and_security_work() {
         let tmp = std::env::temp_dir().join(format!("tingji-mcp-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
 
@@ -594,31 +918,172 @@ mod tests {
             summary: None,
             tracks: vec![],
             speakers: vec![store::Speaker { id: "me".into(), name: "我".into() }],
+            project_id: None,
+            workflow_status: String::new(),
+            workflow_error: None,
+            progress_note: None,
+            title_rev: 0,
+            summary_rev: 0,
         };
         store::save(&tmp, &t).unwrap();
 
-        // 1. initialize
+        let proj = project::new_project("听记工作流".into(), None, Some("升级为项目闭环".into()));
+        project::save(&tmp, &proj).unwrap();
+        t.project_id = Some(proj.id.clone());
+        store::save(&tmp, &t).unwrap();
+
+        // 1. initialize 包含项目能力说明
         let init = handle_request(&tmp, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}})).unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "tingji");
+        assert!(init["result"]["instructions"].as_str().unwrap().contains("list_projects"));
 
-        // 2. notification returns None
-        assert!(handle_request(&tmp, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
-
-        // 3. search_transcripts
+        // 2. search_transcripts 支持 project_id 过滤
         let search = handle_request(&tmp, &json!({
             "jsonrpc":"2.0","id":2,"method":"tools/call",
-            "params":{"name":"search_transcripts","arguments":{"query":"MCP"}}
+            "params":{"name":"search_transcripts","arguments":{"query":"MCP","project_id":"听记工作流"}}
         })).unwrap();
         let text = search["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("产品评审会") && text.contains("确定加入 MCP 协议支持"));
 
-        // 4. save_summary & get_transcript
-        let _ = handle_request(&tmp, &json!({
-            "jsonrpc":"2.0","id":3,"method":"tools/call",
-            "params":{"name":"save_summary","arguments":{"id":"12345678","summary":"## 结论\n- 支持内置 MCP"}}
+        // 3. resources/read 支持携带项目名与 tingji://project/{id}
+        let read_t = handle_request(&tmp, &json!({
+            "jsonrpc":"2.0","id":3,"method":"resources/read",
+            "params":{"uri": format!("tingji://transcript/{}", t.id)}
         })).unwrap();
-        t = store::load(&tmp, &t.id).unwrap();
-        assert_eq!(t.summary.as_deref(), Some("## 结论\n- 支持内置 MCP"));
+        assert!(read_t["result"]["contents"][0]["text"].as_str().unwrap().contains("项目：听记工作流"));
+
+        let read_p = handle_request(&tmp, &json!({
+            "jsonrpc":"2.0","id":4,"method":"resources/read",
+            "params":{"uri": format!("tingji://project/{}", proj.id)}
+        })).unwrap();
+        assert!(read_p["result"]["contents"][0]["text"].as_str().unwrap().contains("升级为项目闭环"));
+
+        // 4. save_summary 拒绝空白 summary
+        let bad_sum = handle_request(&tmp, &json!({
+            "jsonrpc":"2.0","id":5,"method":"tools/call",
+            "params":{"name":"save_summary","arguments":{"id":"12345678","summary":"   "}}
+        })).unwrap();
+        assert_eq!(bad_sum["result"]["isError"], true);
+
+        // 5. 路径穿越被拒绝
+        let trav = handle_request(&tmp, &json!({
+            "jsonrpc":"2.0","id":6,"method":"tools/call",
+            "params":{"name":"get_transcript","arguments":{"id":"../settings"}}
+        })).unwrap();
+        assert_eq!(trav["result"]["isError"], true);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mcp_framing_handles_parse_error_case_insensitive_header_and_size_limit() {
+        let tmp = std::env::temp_dir().join(format!("tingji-mcp-frame-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. 混合大小写头 + 非法 JSON 应返回 -32700 且不中断后续 ping 请求
+        let bad_line = "{bad json}\n";
+        let good_ping = r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#;
+        let framed_ping = format!("CONTENT-LENGTH: {}\r\n\r\n{}", good_ping.len(), good_ping);
+        let input = format!("{bad_line}{framed_ping}");
+        let mut cursor = io::Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve_io(&tmp, &mut cursor, &mut out).unwrap();
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(out_str.contains("-32700"));
+        assert!(out_str.contains("\"id\":9"));
+
+        // 2. 超大 Content-Length（> 16MB）必须被直接拒绝而不分配内存
+        let huge = format!("Content-Length: {}\r\n\r\n", MAX_CONTENT_LENGTH + 1);
+        let mut huge_cursor = io::Cursor::new(huge.as_bytes());
+        assert!(read_message(&mut huge_cursor).is_err());
+
+        // 3. 回归测试（P2-2）：超长单行 JSON 与超长无换行头部均被有界行读取直接拒绝
+        let over_limit_line = format!("{{\"jsonrpc\":\"2.0\",\"data\":\"{}\"}}\n", "a".repeat(256));
+        let mut bounded_cursor = io::Cursor::new(over_limit_line.as_bytes());
+        assert!(read_message_with_limits(&mut bounded_cursor, 128, 64).is_err());
+
+        let huge_no_nl = vec![b'x'; MAX_CONTENT_LENGTH + 64];
+        let mut no_nl_cursor = io::Cursor::new(huge_no_nl);
+        assert!(read_message(&mut no_nl_cursor).is_err());
+
+        let huge_headers = format!(
+            "Content-Length: 2\r\nX-Pad: {}\r\n\r\n{{}}",
+            "h".repeat(128)
+        );
+        let mut hdr_cursor = io::Cursor::new(huge_headers.as_bytes());
+        assert!(read_message_with_limits(&mut hdr_cursor, 1024, 64).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mcp_cross_process_patch_preserves_concurrent_desktop_fields() {
+        // 回归测试（P1-10）：MCP save_summary / rename_transcript 在跨进程锁内只打字段补丁，不覆盖其他字段
+        let tmp = std::env::temp_dir().join(format!("tingji-mcp-patch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let id = "11111111-2222-3333-4444-555555555555";
+        let t = Transcript {
+            id: id.into(),
+            title: "初始标题".into(),
+            created_at: "2026-12-26T10:00:00+08:00".into(),
+            source: "recording".into(),
+            audio_path: String::new(),
+            duration: 30.0,
+            status: "done".into(),
+            error: None,
+            engine: "local".into(),
+            segments: vec![store::Segment::new(0.0, 3.0, "第一句原话".into())],
+            summary: None,
+            tracks: vec![],
+            speakers: vec![],
+            project_id: None,
+            workflow_status: String::new(),
+            workflow_error: None,
+            progress_note: None,
+            title_rev: 0,
+            summary_rev: 0,
+        };
+        store::save(&tmp, &t).unwrap();
+
+        // 模拟桌面端持有跨进程锁正在修改 project_id 与 segments，MCP 线程并发调用 save_summary
+        let lock = store::acquire_file_lock(&tmp, &format!("transcript_{id}"), std::time::Duration::from_secs(5)).unwrap();
+        let tmp_mcp = tmp.clone();
+        let handle = std::thread::spawn(move || {
+            handle_request(
+                &tmp_mcp,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "save_summary",
+                        "arguments": { "id": id, "summary": "## 纪要\nMCP 写入的纪要" }
+                    }
+                }),
+            )
+            .unwrap()
+        });
+
+        // 桌面端在锁内完成归属与逐字稿修改并落盘，随后释放锁
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let mut desktop_t = store::load(&tmp, id).unwrap();
+        desktop_t.project_id = Some("proj-desktop-001".into());
+        desktop_t.segments[0].text = "桌面端刚校对好的原话".into();
+        desktop_t.workflow_status = "synced".into();
+        store::save(&tmp, &desktop_t).unwrap();
+        drop(lock);
+
+        let resp = handle.join().unwrap();
+        assert_eq!(resp["result"]["isError"], false);
+
+        // 最终结果同时保留桌面端修改的 project_id/segments/workflow_status 与 MCP 写入的 summary
+        let final_t = store::load(&tmp, id).unwrap();
+        assert_eq!(final_t.project_id.as_deref(), Some("proj-desktop-001"));
+        assert_eq!(final_t.segments[0].text, "桌面端刚校对好的原话");
+        assert_eq!(final_t.workflow_status, "synced");
+        assert_eq!(final_t.summary.as_deref(), Some("## 纪要\nMCP 写入的纪要"));
+        assert_eq!(final_t.summary_rev, 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

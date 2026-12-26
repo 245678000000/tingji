@@ -72,7 +72,7 @@ pub fn load(dir: &PathBuf) -> Settings {
 }
 
 pub fn save(dir: &PathBuf, s: &Settings) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    std::fs::write(path(dir), serde_json::to_string_pretty(s)?)?;
-    Ok(())
+    let json = serde_json::to_string_pretty(s)?;
+    // 采用唯一临时文件原子替换，避免并发或崩溃写坏设置文件
+    crate::store::atomic_write(&path(dir), json.as_bytes())
 }

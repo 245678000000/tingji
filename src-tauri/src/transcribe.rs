@@ -2,6 +2,7 @@ use crate::audio::{self, TARGET_RATE};
 use crate::settings::{Settings, LEGACY_INITIAL_PROMPT};
 use crate::store::Segment;
 use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig, OfflineRecognizerResult, OfflineSenseVoiceModelConfig};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
@@ -18,26 +19,299 @@ fn normalize_core(s: &str) -> String {
     s.trim().to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
+/// 计算两个归一化字符串的字符 bigram Dice 相似度（范围 0.0 ~ 1.0）。
+fn char_bigram_dice(a: &str, b: &str) -> f64 {
+    let ca: Vec<char> = a.chars().collect();
+    let cb: Vec<char> = b.chars().collect();
+    if ca.len() < 2 || cb.len() < 2 {
+        return if !ca.is_empty() && ca == cb { 1.0 } else { 0.0 };
+    }
+    let mut counts: HashMap<(char, char), usize> = HashMap::new();
+    for w in ca.windows(2) {
+        *counts.entry((w[0], w[1])).or_insert(0) += 1;
+    }
+    let mut overlap = 0usize;
+    for w in cb.windows(2) {
+        if let Some(c) = counts.get_mut(&(w[0], w[1])) {
+            if *c > 0 {
+                *c -= 1;
+                overlap += 1;
+            }
+        }
+    }
+    (2.0 * overlap as f64) / ((ca.len() - 1) + (cb.len() - 1)) as f64
+}
+
+/// 从 initial_prompt 中拆解去重后的词表项。
+fn split_prompt_terms(prompt: &str) -> Vec<String> {
+    let raw = prompt.trim();
+    if raw.is_empty() || raw == LEGACY_INITIAL_PROMPT {
+        return vec![];
+    }
+    let mut terms = Vec::new();
+    let mut seen = HashSet::new();
+    for part in raw.split([',', '，', '、', '\n', ';', '；', '。']) {
+        let t = part.trim();
+        if t.chars().count() < 2 {
+            continue;
+        }
+        let key = t.to_lowercase();
+        if seen.insert(key) {
+            terms.push(t.to_string());
+        }
+    }
+    terms
+}
+
 #[cfg(test)]
 pub fn is_hallucination(text: &str) -> bool {
     is_hallucination_with_prompt(text, "")
 }
 
+/// 判定一段转写文本是否为 Whisper/API 静音幻觉或整段复读 initial_prompt。
+/// 不再误杀会议中正常说出的单个专有术语短句（如 "AlphaFold。"、"TensorFlow"、"单细胞测序。"）
+/// 或包含普通逗号及多个成员名的正常业务发言。
 pub fn is_hallucination_with_prompt(text: &str, prompt: &str) -> bool {
     let t = text.trim().to_lowercase();
     let core = normalize_core(&t);
     if core.is_empty() {
         return true; // 只有标点/括号
     }
-    // 拦截 Whisper 在弱音/静音段直接复读 initial_prompt（整句或后半句）的行为
+
+    // 拦截 Whisper 在弱音/静音段连续复读词表或整段 prompt 的幻觉行为
     let p_core = normalize_core(prompt);
-    if !p_core.is_empty() && core.chars().count() >= 4 && core.chars().count() <= p_core.chars().count() && p_core.contains(&core) {
-        return true;
+    if !p_core.is_empty() {
+        let terms = split_prompt_terms(prompt);
+        let core_chars: Vec<char> = core.chars().collect();
+        let core_len = core_chars.len();
+        let mut covered = vec![false; core_len];
+        let mut matched_count = 0usize;
+        let mut seen_matched = HashSet::new();
+
+        for term in &terms {
+            let tc = normalize_core(term);
+            let tc_chars: Vec<char> = tc.chars().collect();
+            let tc_len = tc_chars.len();
+            if tc_len < 2 || !seen_matched.insert(tc) {
+                continue;
+            }
+            let mut hit_this_term = false;
+            if tc_len <= core_len {
+                for start in 0..=(core_len - tc_len) {
+                    if core_chars[start..start + tc_len] == tc_chars[..] {
+                        hit_this_term = true;
+                        for flag in &mut covered[start..start + tc_len] {
+                            *flag = true;
+                        }
+                    }
+                }
+            }
+            if hit_this_term {
+                matched_count += 1;
+            }
+        }
+
+        // 按非重叠匹配区间计算词表真实覆盖率
+        let covered_chars = covered.iter().filter(|&&b| b).count();
+        // 普通中英文逗号 `,` / `，` 不再作为词表复读充分条件，仅顿号/分号等纯列表分隔符才算
+        let has_pure_list_sep = text.contains(['、', '；', ';']);
+        // 含疑问语气词或问号的短句（如「张三，李四呢？」「AlphaFold，PyTorch呢？」）为正常业务提问，绝不按列表复读误杀（P1-R8）
+        let trimmed_text = text.trim();
+        let core_ends_question = trimmed_text
+            .trim_end_matches(|c: char| matches!(c, '？' | '?' | '。' | '.' | '！' | '!'))
+            .ends_with(['呢', '吗']);
+        let is_question_utterance = trimmed_text.contains(['？', '?']) || core_ends_question;
+
+        // 规则 1：单句命中 >= 2 个不同词表项，且非疑问句，且非重叠词表覆盖率 >= 75%（纯列表分隔形态也需覆盖率 >= 65%）
+        if !is_question_utterance
+            && matched_count >= 2
+            && (covered_chars * 100 >= core_len * 75
+                || (has_pure_list_sep && covered_chars * 100 >= core_len * 65))
+        {
+            return true;
+        }
+        // 规则 2：prompt 包含 >= 2 个词表项且总长足够，输出整段与 prompt 高度相似
+        if !is_question_utterance && terms.len() >= 2 && p_core.chars().count() >= 8 && core_len >= 6 {
+            let dice = char_bigram_dice(&core, &p_core);
+            if dice >= 0.75 {
+                return true;
+            }
+        }
+        // 规则 3：仅针对多词/带标点分句的长句型提示词；任意无分隔符的单项专有词表（含长中文机构名、TensorFlow 等）均豁免（P1-R8）
+        if terms.len() == 1 && p_core.chars().count() >= 14 && core_len >= 12 {
+            let single = terms[0].trim();
+            let has_internal_sentence_sep = single.split_whitespace().count() >= 3
+                || prompt.contains([',', '，', '、', ';', '；', '。', '\n']);
+            if has_internal_sentence_sep {
+                let dice = char_bigram_dice(&core, &p_core);
+                if dice >= 0.85 {
+                    return true;
+                }
+            }
+        }
     }
+
     // 短句才判定内置幻觉词（中文按 30 字以内，英文/混合按有效词长折算），避免误删正常长发言里偶然提到的词
     let cjk = t.chars().filter(|&c| ('\u{4e00}'..='\u{9fff}').contains(&c)).count();
     let short_enough = if cjk > 0 { t.chars().count() <= 30 } else { t.chars().count() <= 64 };
     short_enough && HALLUCINATIONS.iter().any(|h| t.contains(h))
+}
+
+/// 拆分驼峰英文词以便匹配 SenseVoice 常产生的空格分词形式（例如 `AlphaFold` -> `alpha fold`）。
+fn split_camel_parts(term: &str) -> Option<String> {
+    if !term.is_ascii() || !term.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let chars: Vec<char> = term.chars().collect();
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if i > 0 && c.is_ascii_uppercase() && chars[i - 1].is_ascii_lowercase() {
+            if !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+        }
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    if parts.len() >= 2 && parts.len() <= 3 {
+        Some(parts.join(" "))
+    } else {
+        None
+    }
+}
+
+/// 在保持英文单词边界安全的前提下，执行 ASCII 大小写无关的精确词表替换（不误伤单词内部子串，如 `mail` 中的 `ai`）。
+fn replace_ascii_term_ci(input: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || !needle.is_ascii() {
+        return input.to_string();
+    }
+    let needle_lc: Vec<u8> = needle.bytes().map(|b| b.to_ascii_lowercase()).collect();
+    let nlen = needle_lc.len();
+    let bytes = input.as_bytes();
+    if bytes.len() < nlen {
+        return input.to_string();
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + nlen <= bytes.len()
+            && bytes[i..i + nlen]
+                .iter()
+                .zip(needle_lc.iter())
+                .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+        {
+            // 边界检查：确保匹配起止均落在 UTF-8 字符边界上，且左右不紧贴其他 ASCII 字母或数字
+            let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let right_ok = i + nlen == bytes.len() || !bytes[i + nlen].is_ascii_alphanumeric();
+            if left_ok && right_ok && input.is_char_boundary(i) && input.is_char_boundary(i + nlen) {
+                out.push_str(replacement);
+                i += nlen;
+                continue;
+            }
+        }
+        // 前进一个完整 UTF-8 字符
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// 轻量词表后处理（面向 SenseVoice 等不支持原生 initial_prompt 的引擎）：
+/// 对项目术语与成员名执行英文大小写规范化、驼峰空格合并与精确匹配纠偏，不影响任何时间戳。
+pub fn apply_glossary_postprocess(text: &str, prompt: &str) -> String {
+    if text.trim().is_empty() {
+        return text.to_string();
+    }
+    let mut terms = split_prompt_terms(prompt);
+    if terms.is_empty() {
+        return text.to_string();
+    }
+    // 长词优先，防止短词先替换破坏长专有词
+    terms.sort_by_key(|t| std::cmp::Reverse(t.chars().count()));
+
+    let mut out = text.to_string();
+    for term in terms {
+        // 仅对包含 ASCII 字母的术语/英文名/缩写执行大小写与空格规范化
+        if term.chars().any(|c| c.is_ascii_alphabetic()) {
+            if term.is_ascii() {
+                if let Some(spaced) = split_camel_parts(&term) {
+                    out = replace_ascii_term_ci(&out, &spaced, &term);
+                }
+                out = replace_ascii_term_ci(&out, &term, &term);
+            } else {
+                // 中英混合术语（如 "Qwen3模型"、"A中"）：严格使用 to_ascii_lowercase() 保持 UTF-8 字节布局完全一致，
+                // 并对全部偏移执行 is_char_boundary 与 .get() 防御，彻底杜绝非 ASCII 大小写变长字符（如 İ/ẞ）触发切片崩溃。
+                let t_lc = term.to_ascii_lowercase();
+                let o_lc = out.to_ascii_lowercase();
+                if !t_lc.is_empty() && o_lc.contains(&t_lc) && !out.contains(&term) {
+                    let t_bytes = t_lc.as_bytes();
+                    let o_bytes = out.as_bytes();
+                    let first_is_ascii_alnum = t_bytes.first().is_some_and(|b| b.is_ascii_alphanumeric());
+                    let last_is_ascii_alnum = t_bytes.last().is_some_and(|b| b.is_ascii_alphanumeric());
+
+                    let mut rebuilt = String::with_capacity(out.len());
+                    let mut cursor = 0usize;
+                    let mut search_from = 0usize;
+                    let mut ok = true;
+
+                    while search_from < o_lc.len() {
+                        let Some(tail_lc) = o_lc.get(search_from..) else {
+                            ok = false;
+                            break;
+                        };
+                        let Some(rel_pos) = tail_lc.find(&t_lc) else {
+                            break;
+                        };
+                        let abs = search_from + rel_pos;
+                        let end = abs + t_lc.len();
+
+                        if !out.is_char_boundary(cursor) || !out.is_char_boundary(abs) || !out.is_char_boundary(end) {
+                            ok = false;
+                            break;
+                        }
+
+                        // 若术语首尾为 ASCII 字母数字，确保不误伤紧邻的英文单词内部子串
+                        let left_ok = !first_is_ascii_alnum
+                            || abs == 0
+                            || !o_bytes[abs - 1].is_ascii_alphanumeric();
+                        let right_ok = !last_is_ascii_alnum
+                            || end == o_bytes.len()
+                            || !o_bytes[end].is_ascii_alphanumeric();
+
+                        if left_ok && right_ok {
+                            if let Some(prefix) = out.get(cursor..abs) {
+                                rebuilt.push_str(prefix);
+                                rebuilt.push_str(&term);
+                                cursor = end;
+                                search_from = end;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else if let Some(ch) = o_lc.get(abs..).and_then(|s| s.chars().next()) {
+                            search_from = abs + ch.len_utf8();
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+
+                    if ok {
+                        if let Some(rest) = out.get(cursor..) {
+                            rebuilt.push_str(rest);
+                            out = rebuilt;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 清理旧版默认祈使句提示词，避免 Whisper 在键盘声或环境噪音上将其当作前文续写复读。
@@ -156,6 +430,7 @@ pub fn local(
             if text.is_empty() || is_hallucination_with_prompt(&text, &prompt) {
                 continue;
             }
+            let text = apply_glossary_postprocess(&text, &prompt);
             // whisper 时间戳单位是 10ms
             let start = (piece.offset + seg.start_timestamp() as f64 / 100.0).min(limit);
             let end = (piece.offset + seg.end_timestamp() as f64 / 100.0).min(limit).max(start);
@@ -181,6 +456,8 @@ fn sense_voice_lang(lang: &str) -> &'static str {
     }
 }
 
+/// SenseVoice 分句：彻底移除 initial_prompt 复读拦截（仅保留内置字幕尾语过滤），
+/// 并应用轻量词表后处理规范化专有术语大小写，完整保留原始时间戳。
 fn split_sense_voice_segments(
     offset: f64,
     limit: f64,
@@ -191,10 +468,12 @@ fn split_sense_voice_segments(
     let mut out = Vec::new();
     let push_seg = |out: &mut Vec<Segment>, s0: f64, s1: f64, text: String| {
         let t = text.trim().to_string();
-        if !t.is_empty() && !is_hallucination_with_prompt(&t, prompt) {
+        // SenseVoice 不接收 initial_prompt，仅传空 prompt 做内置尾语过滤，绝不误杀词表术语
+        if !t.is_empty() && !is_hallucination_with_prompt(&t, "") {
+            let normalized = apply_glossary_postprocess(&t, prompt);
             let start = s0.clamp(offset, limit);
             let end = s1.clamp(start, limit);
-            let mut seg = Segment::new(start, end, t);
+            let mut seg = Segment::new(start, end, normalized);
             seg.speaker = speaker.clone();
             out.push(seg);
         }
@@ -404,6 +683,7 @@ pub async fn api(settings: &Settings, key: Option<String>, pieces: &[Piece<'_>],
     let mut done = 0usize;
     let mut verbose = true; // 一旦发现不支持 verbose_json，后续请求都用 json
     let prompt = effective_prompt(settings);
+    let is_sense_voice_api = settings.asr_api_model.to_lowercase().contains("sensevoice");
     let mut out = Vec::new();
 
     for batch in &batches {
@@ -442,9 +722,11 @@ pub async fn api(settings: &Settings, key: Option<String>, pieces: &[Piece<'_>],
             anyhow::bail!("转写接口返回 {status}：{}", text.chars().take(300).collect::<String>());
         };
 
+        let filter_prompt = if is_sense_voice_api { "" } else { prompt.as_str() };
         let mut push = |start: f64, end: f64, speaker: Option<String>, text: String| {
-            if !text.is_empty() && !is_hallucination_with_prompt(&text, &prompt) {
-                let mut s = Segment::new(start, end.max(start), text);
+            if !text.is_empty() && !is_hallucination_with_prompt(&text, filter_prompt) {
+                let normalized = apply_glossary_postprocess(&text, &prompt);
+                let mut s = Segment::new(start, end.max(start), normalized);
                 s.speaker = speaker;
                 out.push(s);
             }
@@ -483,21 +765,80 @@ pub async fn api(settings: &Settings, key: Option<String>, pieces: &[Piece<'_>],
 
 #[cfg(test)]
 mod tests {
-    use super::{is_hallucination, is_hallucination_with_prompt};
+    use super::{apply_glossary_postprocess, is_hallucination, is_hallucination_with_prompt};
 
     #[test]
-    fn filters_common_hallucinations() {
+    fn filters_common_hallucinations_without_killing_glossary_terms() {
         assert!(is_hallucination("( 字幕:J Chong )"));
         assert!(is_hallucination("请不吝点赞 订阅 转发 打赏支持明镜与点点栏目"));
         assert!(is_hallucination("Thank you for watching!"));
         assert!(is_hallucination("MING PAO CANADA // MING PAO TORONTO"));
         assert!(is_hallucination("使用简体中文。"));
         assert!(is_hallucination("..."));
+
+        // 连续复读整段 prompt 或多个词表项应当拦截
         assert!(is_hallucination_with_prompt(
             "讨论项目进度、技术方案与日常安排。",
             "会议纪要，讨论项目进度、技术方案与日常安排。"
         ));
+        assert!(is_hallucination_with_prompt(
+            "AlphaFold、PyTorch、单细胞测序",
+            "AlphaFold、PyTorch、单细胞测序、张老师"
+        ));
+
+        // 单个专有术语短句绝不能被误杀！
+        let glossary_prompt = "AlphaFold、PyTorch、单细胞测序、SenseVoice、张老师";
+        assert!(!is_hallucination_with_prompt("AlphaFold。", glossary_prompt));
+        assert!(!is_hallucination_with_prompt("PyTorch", glossary_prompt));
+        assert!(!is_hallucination_with_prompt("单细胞测序。", glossary_prompt));
+        assert!(!is_hallucination_with_prompt("SenseVoice", glossary_prompt));
+
+        // 回归测试（P1-11）：含普通逗号与多成员名的正常业务发言绝不能被误杀，单项英文术语如 TensorFlow 亦不被规则 3 误杀
+        assert!(!is_hallucination_with_prompt(
+            "张三负责整理本周实验数据，李四下周三之前提交最终报告。",
+            "张三、李四"
+        ));
+        assert!(!is_hallucination_with_prompt("TensorFlow", "TensorFlow"));
+        assert!(!is_hallucination_with_prompt("TensorFlow。", "TensorFlow"));
+        // 含顿号的正常长发言（词表覆盖率低）也不应被误杀
+        assert!(!is_hallucination_with_prompt(
+            "张三、李四明天上午一起参加架构评审并提交测试报告。",
+            "张三、李四"
+        ));
+        // 回归测试（P1-R8）：带疑问语气词的高覆盖率业务短句、以及无分隔符的长中文单项专有名词均不被误杀
+        assert!(!is_hallucination_with_prompt("张三，李四呢？", "张三、李四"));
+        assert!(!is_hallucination_with_prompt("AlphaFold，PyTorch呢？", "AlphaFold、PyTorch"));
+        assert!(!is_hallucination_with_prompt("张三，李四来了吗", "张三、李四"));
+        assert!(!is_hallucination_with_prompt(
+            "中华人民共和国国家发展和改革委员会",
+            "中华人民共和国国家发展和改革委员会"
+        ));
+
         assert!(!is_hallucination("大家好，今天我们开会讨论一下下个季度的产品计划"));
         assert!(!is_hallucination("这个视频的字幕需要我们下周之前全部校对完，然后再交给法务部门审核一遍。"));
+    }
+
+    #[test]
+    fn glossary_postprocess_normalizes_case_and_camel_without_false_matches() {
+        let prompt = "AlphaFold、PyTorch、SenseVoice、AI、MCP";
+        assert_eq!(
+            apply_glossary_postprocess("我们用 alphafold 和 py torch 跑了实验", prompt),
+            "我们用 AlphaFold 和 PyTorch 跑了实验"
+        );
+        assert_eq!(
+            apply_glossary_postprocess("请发送 mail 确认 mcp 接入 ai 能力", prompt),
+            "请发送 mail 确认 MCP 接入 AI 能力"
+        );
+        assert_eq!(
+            apply_glossary_postprocess("sense voice 效果不错", prompt),
+            "SenseVoice 效果不错"
+        );
+    }
+
+    #[test]
+    fn glossary_postprocess_mixed_unicode_case_expansion_never_panics() {
+        // 回归测试（P0-3）：Codex 反例 İa中ẞ 配词表 A中，UTF-8 大小写字节长度变化绝不可触发切片 panic
+        assert_eq!(apply_glossary_postprocess("İa中ẞ", "A中"), "İA中ẞ");
+        assert_eq!(apply_glossary_postprocess("我们部署了 qwen3模型 来做总结", "Qwen3模型"), "我们部署了 Qwen3模型 来做总结");
     }
 }
